@@ -1,0 +1,94 @@
+# The REAL system for use on one computer or a local server: starts EMPTY, no demo data, no demo sign-in.
+# http://localhost:8095   Start with start.cmd, which creates .env (setup code, secret key, database password)
+# on first run. The first person to open the page creates the administrator with the code in setup-code.txt.
+# For a production server with HTTPS use docker-compose.prod.yml instead (docs/DEPLOYMENT.md).
+name: afin-local
+
+x-backend: &backend
+  build: ./backend
+  restart: unless-stopped
+  environment:
+    APP_ENV: development          # plain HTTP on this machine; production settings need HTTPS
+    DATABASE_URL: postgresql+psycopg://afin:${DB_PASSWORD:?run start.cmd once to create .env}@db:5432/afin
+    REDIS_URL: redis://redis:6379/0
+    SECRET_KEY: ${SECRET_KEY:?run start.cmd once to create .env}
+    SETUP_CODE: ${SETUP_CODE:-}
+    DEMO_LOGIN_ENABLED: "false"
+    STORAGE_BACKEND: filesystem
+    STORAGE_PATH: /data/documents
+  volumes:
+    - documents:/data/documents
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: afin
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?run start.cmd once to create .env}
+      POSTGRES_DB: afin
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U afin -d afin"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redisdata:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Runs once per start: fixes volume ownership and applies database migrations. Loads no data.
+  init:
+    <<: *backend
+    restart: "no"
+    user: root
+    command: ["sh", "-c", "chown -R afin /data/documents && su afin -s /bin/sh -c 'alembic upgrade head && python -m app.cli setup-ktm'"]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck: { disable: true }
+
+  api:
+    <<: *backend
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  worker:
+    <<: *backend
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "--concurrency", "2", "--loglevel", "INFO"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping -d celery@$$HOSTNAME --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  beat:
+    <<: *backend
+    command: ["celery", "-A", "app.worker.celery_app", "beat", "--loglevel", "INFO", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck: { disable: true }
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    ports: ["${WEB_PORT:-8095}:80"]   # 8095 is free of the other projects on this PC
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  redisdata:
+  documents:

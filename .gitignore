@@ -1,0 +1,36 @@
+.env
+.env.*
+!.env.production.example
+!backend/.env.example
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+backend/var/
+frontend/test-results/
+frontend/playwright-report/
+*.pem
+*.key
+backups/
+celerybeat-schedule*
+dump.rdb
+
+# local run files
+.env
+setup-code.txt
+start-log.txt
+start-demo-log.txt
+ports-log.txt
+backups/
+
+# not for GitHub: real airline data, local notes and leftovers
+backend/app/data/
+backend/tests/data/
+Claude outputs/
+_to_delete/
+lan-address.txt
+push-log.txt
+*.zip
+push-message.txt

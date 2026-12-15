@@ -1,0 +1,13 @@
+Two project files could not be written to their real locations by the remote file tool,
+which blocks .env* files and .github/workflows. They are here instead. Copy them once:
+
+  to-place\env.production.example    ->  .env.production.example          (project root)
+  to-place\github-workflow-ci.yml    ->  .github\workflows\ci.yml         (create the folders)
+
+PowerShell, from the project folder:
+
+  Copy-Item to-place\env.production.example .env.production.example
+  New-Item -ItemType Directory -Force .github\workflows | Out-Null
+  Copy-Item to-place\github-workflow-ci.yml .github\workflows\ci.yml
+
+Then this to-place folder can be deleted. The zip sent in the chat already has both in place.

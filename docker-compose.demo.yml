@@ -1,0 +1,85 @@
+# DEMO stack: invented sample data and one-click demo sign-in, on http://localhost:8096.
+# Separate project, containers and volumes from the real system, so demo data never mixes with real data.
+# Also used by CI for the Playwright workflows.   Start: start-demo.cmd   (or docker compose -f docker-compose.demo.yml up -d --build --wait)
+name: afin-demo
+
+x-backend: &backend
+  build: ./backend
+  environment: &backend-env
+    APP_ENV: development
+    DATABASE_URL: postgresql+psycopg://afin:afin@db:5432/afin
+    REDIS_URL: redis://redis:6379/0
+    SECRET_KEY: dev-secret-not-for-production
+    DEMO_LOGIN_ENABLED: "true"
+    STORAGE_BACKEND: filesystem
+    STORAGE_PATH: /data/documents
+  volumes:
+    - documents:/data/documents
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: afin
+      POSTGRES_PASSWORD: afin
+      POSTGRES_DB: afin
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U afin -d afin"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Runs once: fixes volume ownership, migrates, loads synthetic data (no-op when data exists).
+  init:
+    <<: *backend
+    user: root
+    command: ["sh", "-c", "chown -R afin /data/documents && su afin -s /bin/sh -c 'alembic upgrade head && python -m app.seed'"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+    healthcheck: { disable: true }
+
+  api:
+    <<: *backend
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  worker:
+    <<: *backend
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "--concurrency", "2", "--loglevel", "INFO"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping -d celery@$$HOSTNAME --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  beat:
+    <<: *backend
+    command: ["celery", "-A", "app.worker.celery_app", "beat", "--loglevel", "INFO", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    healthcheck: { disable: true }
+
+  web:
+    build: ./frontend
+    ports: ["${DEMO_PORT:-8096}:80"]
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  documents:
