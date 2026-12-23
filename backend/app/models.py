@@ -147,6 +147,9 @@ class Contract(Base):
     tax_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))  # added on the flight total, e.g. VAT 13%
     # Which invoice this contract's charges are checked against: '' (not set), AIRPORT or GROUND_HANDLING.
     invoice_kind: Mapped[str] = mapped_column(String(16), server_default=text("''"))
+    # The agent's bank guarantee (or deposit) held under this agreement: until when, and a short note (amount, bank).
+    guarantee_until: Mapped[date | None] = mapped_column(Date)
+    guarantee_note: Mapped[str] = mapped_column(String(200), server_default=text("''"))
     vendor: Mapped[Vendor] = relationship(lazy="selectin")
     station: Mapped[Station] = relationship(lazy="selectin")
     __table_args__ = (
@@ -596,6 +599,73 @@ class TaxInvoice(Base):
     __table_args__ = (UniqueConstraint("station_id", "month", "kind", name="uq_tax_invoice"),)
 
 
+class CaabRecRow(Base):
+    """One date of the CAAB passenger reconciliation (Dhaka): the station's changes to the flight log's figures for the
+    reconciliation only (None = as in the flight log), its remarks, and its verification. Every change is also in the
+    audit log. verified_sig: the figures as they were when verified; if they change, the date is no longer verified."""
+    __tablename__ = "caab_rec_rows"
+    id: Mapped[uuid.UUID] = _uuid()
+    station_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stations.id"))
+    month: Mapped[date] = mapped_column(Date)
+    day: Mapped[date] = mapped_column(Date)
+    sys_pob: Mapped[int | None] = mapped_column(Integer)
+    sys_non_saarc: Mapped[int | None] = mapped_column(Integer)
+    sys_saarc: Mapped[int | None] = mapped_column(Integer)
+    remarks: Mapped[str] = mapped_column(String(500), server_default=text("''"))
+    verified_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_sig: Mapped[str] = mapped_column(String(400), server_default=text("''"))
+    # Figures entered by hand where H9's detail or CAAB's documents are not imported (or lack the date): used only then.
+    h9_pob: Mapped[int | None] = mapped_column(Integer)
+    h9_non_saarc: Mapped[int | None] = mapped_column(Integer)
+    caab_total: Mapped[int | None] = mapped_column(Integer)
+    caab_area1: Mapped[int | None] = mapped_column(Integer)
+    caab_area2: Mapped[int | None] = mapped_column(Integer)
+    billed_ow: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    billed_fatt: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    billed_bd: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    billed_p7p8: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    updated_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    updated_at: Mapped[datetime] = _now()
+    __table_args__ = (UniqueConstraint("station_id", "day", name="uq_caab_rec_row"),)
+
+
+class DiscrepancyRecord(Base):
+    """A discrepancy raised with an airport, handling agent or authority (the admin team's record): what was raised,
+    the credit note expected, and what came of it."""
+    __tablename__ = "discrepancy_records"
+    id: Mapped[uuid.UUID] = _uuid()
+    date_raised: Mapped[date] = mapped_column(Date)
+    raised_to: Mapped[str] = mapped_column(String(80))
+    station_code: Mapped[str] = mapped_column(String(3), server_default=text("''"))
+    discrepancy: Mapped[str] = mapped_column(Text)
+    action_taken: Mapped[str] = mapped_column(String(300), server_default=text("''"))
+    status: Mapped[str] = mapped_column(String(12), server_default=text("'PENDING'"))       # PENDING or DONE
+    outcome: Mapped[str] = mapped_column(String(20), server_default=text("'OPEN'"))
+    currency: Mapped[str] = mapped_column(String(3), server_default=text("''"))
+    expected_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    expected_text: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    recovered_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    credit_note: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    # Raised from an uploaded invoice: the invoice, and the e-mail sent to the agent
+    upload_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("summary_uploads.id", ondelete="SET NULL"))
+    mail_text: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = _now()
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    updated_at: Mapped[datetime] = _now()
+
+
+class FxRate(Base):
+    """How many of a currency make one US dollar, for the discrepancy dashboard's USD totals."""
+    __tablename__ = "fx_rates"
+    currency: Mapped[str] = mapped_column(String(3), primary_key=True)
+    per_usd: Mapped[Decimal] = mapped_column(Numeric(14, 6))
+    source: Mapped[str] = mapped_column(String(200), server_default=text("''"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    updated_at: Mapped[datetime] = _now()
+
+
 class SummaryUpload(Base):
     """A handling agent's invoice uploaded to the station summary (Dubai: dnata), read into its summary lines and its
     flights. It may cover a week, a fortnight or a month; the summary takes the flights in the dates chosen."""
@@ -611,6 +681,43 @@ class SummaryUpload(Base):
     file_name: Mapped[str] = mapped_column(String(200), server_default=text("''"))
     uploaded_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     uploaded_at: Mapped[datetime] = _now()
+    # The verification staff's check of the invoice: their remarks (a discrepancy, waiting for an email, …) and Verified.
+    remarks: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    remarks_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    remarks_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class InvoiceDispute(Base):
+    """A line of an uploaded invoice disputed with the agent, followed until it is credited, rejected or withdrawn."""
+    __tablename__ = "invoice_disputes"
+    id: Mapped[uuid.UUID] = _uuid()
+    upload_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("summary_uploads.id", ondelete="CASCADE"), index=True)
+    station_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("stations.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    invoice_no: Mapped[str] = mapped_column(String(60), server_default=text("''"))
+    line: Mapped[str] = mapped_column(String(200))
+    currency: Mapped[str] = mapped_column(String(3), server_default=text("''"))
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))          # amount disputed
+    reason: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    # OPEN (noted) -> RAISED (sent to the agent) -> ACCEPTED (credit expected) -> CREDITED; or REJECTED / WITHDRAWN
+    status: Mapped[str] = mapped_column(String(10), server_default=text("'OPEN'"))
+    raised_on: Mapped[date | None] = mapped_column(Date)
+    agent_reply: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    credit_note_no: Mapped[str] = mapped_column(String(60), server_default=text("''"))
+    credit_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    credit_date: Mapped[date | None] = mapped_column(Date)
+    # the discrepancy record (the admin team's sheet) it is kept in
+    record_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("discrepancy_records.id", ondelete="SET NULL"))
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = _now()
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("status IN ('OPEN','RAISED','ACCEPTED','CREDITED','REJECTED','WITHDRAWN')", name="ck_dispute_status"),
+        CheckConstraint("amount > 0", name="ck_dispute_amount"),
+    )
 
 
 class SummaryNote(Base):

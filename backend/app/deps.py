@@ -30,6 +30,9 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
     # FOCS: the flight dispatch day-to-day record and shift handover.
     # Importing H9's monthly transit and POB reports to check a station's transit and point-to-point passengers.
     "transit.import": ("STATION_MANAGER", "CONTRACT_TEAM"),
+    # The CAAB passenger reconciliation: the station's staff review it, change the system's figures for it, enter
+    # remarks and verify each date.
+    "caab_rec.edit": ("STATION_AGENT", "STATION_MANAGER", "CONTRACT_TEAM"),
     "focs.view": ("FLIGHT_DISPATCH",),
     "focs.edit": ("FLIGHT_DISPATCH",),
 }

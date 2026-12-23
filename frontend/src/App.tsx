@@ -6,6 +6,11 @@ import Admin from "./pages/Admin";
 import Focs from "./pages/Focs";
 import TransitCheck from "./pages/TransitCheck";
 import StationSummary from "./pages/StationSummary";
+import DiscrepancyRecord from "./pages/DiscrepancyRecord";
+import VerifiedInvoices from "./pages/VerifiedInvoices";
+import DisputesPage from "./pages/Disputes";
+import { useRef } from "react";
+import { useLocation } from "react-router-dom";
 import { ChangePasswordDialog, ForcedPasswordChange } from "./pages/ChangePassword";
 import Rates from "./pages/Rates";
 import Home from "./pages/Home";
@@ -71,6 +76,7 @@ export default function App() {
           {(isStation || can(me, "flight_log.return") || me.role === "ADMIN") && <NavLink to="/station/flight-log">Daily flight log</NavLink>}
           {can(me, "rates.view") && <NavLink to="/rates">Rates and costs</NavLink>}
           {can(me, "focs.view") && <NavLink to="/focs">FOCS</NavLink>}
+          {can(me, "admin") && <ControlMenu />}
           {can(me, "admin") && <NavLink to="/admin">Administration</NavLink>}
         </nav>
         <div className="who">
@@ -96,6 +102,10 @@ export default function App() {
           <Route path="/" element={me.role === "FLIGHT_DISPATCH" ? <Navigate to="/focs" replace /> : <Home />} />
           <Route path="/station/flight-log" element={<Guard me={me} capability="flight_log.view"><StationLog /></Guard>} />
           <Route path="/rates/*" element={<Guard me={me} capability="rates.view"><Rates /></Guard>} />
+          <Route path="/dashboard" element={<Navigate to="/discrepancy-record" replace />} />
+          <Route path="/disputes" element={<Guard me={me} capability="admin"><DisputesPage /></Guard>} />
+          <Route path="/verified-invoices" element={<Guard me={me} capability="admin"><VerifiedInvoices /></Guard>} />
+          <Route path="/discrepancy-record" element={<Guard me={me} capability="admin"><DiscrepancyRecord /></Guard>} />
           <Route path="/station/summary" element={<Guard me={me} capability="admin"><StationSummary /></Guard>} />
           <Route path="/station/transit-check" element={<Guard me={me} capability="flight_log.view"><TransitCheck /></Guard>} />
           <Route path="/focs" element={<Guard me={me} capability="focs.view"><Focs /></Guard>} />
@@ -105,4 +115,27 @@ export default function App() {
       </main>
     </MeContext.Provider>
   );
+}
+
+
+/** Discrepancy record, verified invoices and disputes, under one menu. */
+function ControlMenu() {
+  const ref = useRef<HTMLDetailsElement>(null);
+  const loc = useLocation();
+  const here = ["/discrepancy-record", "/verified-invoices", "/disputes"].some((p) => loc.pathname.startsWith(p));
+  useEffect(() => { if (ref.current) ref.current.open = false; }, [loc.pathname]);
+  useEffect(() => {
+    const close = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) ref.current.open = false; };
+    document.addEventListener("click", close);
+    return () => document.removeEventListener("click", close);
+  }, []);
+  return (
+    <details ref={ref} className={`navmenu${here ? " is-here" : ""}`}>
+      <summary>Invoice control</summary>
+      <div className="navmenu-list">
+        <NavLink to="/discrepancy-record">Discrepancy record and dashboard</NavLink>
+        <NavLink to="/verified-invoices">Verified invoices</NavLink>
+        <NavLink to="/disputes">Disputes and credit notes</NavLink>
+      </div>
+    </details>);
 }

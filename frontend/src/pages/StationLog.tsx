@@ -200,6 +200,12 @@ function withSplit(before: Values, after: Values, code: string): Values {
 const NO_ATB_STATIONS = ["DOH", "KUL", "DXB", "DMM", "RUH", "DAC"];
 /** Stations that record passengers as Nepali / foreigner / transit / infant; the others record the total POB only. */
 const PAX_SPLIT_STATIONS = ["KTM", "PHH"];
+const PAX_PARTS: (keyof Values)[] = ["pax_nepali", "pax_foreign", "pax_transit", "pax_infant"];
+/** Total POB at a split station: Nepali + Foreigner + Transit (DT) + Infant; blank while none of them is typed. */
+const withTotal = (v: Values): Values => {
+  const typed = PAX_PARTS.filter((k) => String(v[k] ?? "").trim() !== "");
+  return { ...v, pax_pob: typed.length ? String(typed.reduce((t, k) => t + num(String(v[k])), 0)) : "" };
+};
 /** Stations that record passengers as SAARC / outside SAARC / infant (their departure taxes differ by destination). */
 const SAARC_STATIONS = ["DAC"];
 
@@ -403,10 +409,13 @@ export default function StationLog() {
     if (field === "aircraft_reg") next.aircraft_type = aircraft.find((a) => a.registration === value)?.aircraft_type ?? "";
     if (field === "departure_date" && (!v.arrival_date || v.arrival_date === v.departure_date || v.arrival_date < value)) next.arrival_date = value;
     if (field === "cargo_in_kg" || field === "cargo_out_kg") next = withCargo(v, next);
-    if (field === "pax_pob" || field === "route_from" || field === "route_to") next = withPob(v, next);
     // Outside SAARC typed in the grid replaces any transit entered earlier by onward sector.
     if (field === "pax_transit" && hasSectors(v)) next = { ...next, transit_sectors: {} };
-    if (field === "pax_pob" || field === "route_from" || field === "route_to" || field === "pax_transit" || field === "pax_infant") next = withSplit(v, next, code);
+    // Nepali + Foreigner + Transit (DT) + Infant make the Total POB: it is worked out as they are typed (it can still be overtyped).
+    const parts = paxSplit && PAX_PARTS.includes(field);
+    if (parts) next = withTotal(next);
+    if (parts || field === "pax_pob" || field === "route_from" || field === "route_to") next = withPob(v, next);
+    if (parts || field === "pax_pob" || field === "route_from" || field === "route_to" || field === "pax_transit" || field === "pax_infant") next = withSplit(v, next, code);
     return next;
   }, field);
 
@@ -688,8 +697,9 @@ export default function StationLog() {
               </select>
             ) : <button className="btn" onClick={() => exportPeriod("")}>Export period</button>}
             {can(me, "admin") && <Link className="btn" to={`/station/summary?station=${stationId}&from=${period.from}&to=${period.to}`}
-              title="The flight log of these dates laid out like the handling agent's invoice, reconciled with the invoice uploaded">Summary</Link>}
-            {TRANSIT_SECTORS[code] && <Link className="btn" to={`/station/transit-check?station=${stationId}&month=${period.from.slice(0, 7)}`}>Transit check</Link>}
+              title="The flight log of these dates laid out like the handling agent's invoice, reconciled with the invoice uploaded">Invoice reconciliation</Link>}
+            {!can(me, "admin") && TRANSIT_SECTORS[code] && <Link className="btn" to={`/station/transit-check?station=${stationId}&month=${period.from.slice(0, 7)}`}
+              title="CAAB's passenger taxes reconciled with the flight log">Invoice reconciliation</Link>}
             {editable && <>
               <button className="btn" onClick={() => dirtyCount ? setBanner("Save your unsaved rows before importing, so the import does not replace them.") : setImportOpen(true)}>Import Excel</button>
               <button className="btn" onClick={() => addRow()}>Add flight</button>

@@ -7,25 +7,29 @@ a format still gets the system summary (the services by name); its invoice can b
 """
 from __future__ import annotations
 
+import calendar
 import io
 import re
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import FlightLog, Station, SummaryNote, SummaryUpload
+from ..models import FlightLog, Station, SummaryNote, SummaryUpload, User
+from openpyxl import load_workbook
+
 from . import costing
 
 CENT = Decimal("0.01")
 KIND_LABEL = {"AIRPORT": "Airport invoice", "GROUND_HANDLING": "Ground handling invoice"}
 
 
-class ReadError(ValueError):
-    pass
+from .more_readers import (DACO_LINES, DACO_NOTES, NAC_LINES, NAC_NOTES, SGS_LINES, SGS_NOTES, ReadError,  # noqa: E402
+                           read_daco, read_nac, read_sgs)
 
 
 def _d(s: str) -> Decimal:
@@ -176,7 +180,7 @@ def _typed_names(summary: list[dict]) -> set[str]:
 # Dubai, dnata: the invoice's line names and the services of the agreement they are made of.
 DNATA_LINES = [
     ("Turnaround handling", ["DN_TURN_A319", "DN_TURN_A320"], True),
-    ("Economic Surcharge", [], True),
+    ("Economic Surcharge", ["DN_ECON_A319", "DN_ECON_A320"], True),
     ("ACU Mobile", ["DN_ACU_NB"], False),
     ("Additional Counter", ["DN_CHECKIN_ADDL"], False),
     ("Additional Crew Transport", ["DN_CREW_BUS"], False),
@@ -199,8 +203,9 @@ DNATA_LINES = [
 ]
 # Why a line can differ, where the agreement explains it.
 DNATA_NOTES = {
-    "Economic Surcharge": "The economic (fuel) surcharge is not an automatic charge in the dnata agreement: Appendix 3 "
-                          "sets 1% to 10% of basic handling by the UAE fuel price. The invoice charges {pct} of the turnaround.",
+    "Economic Surcharge": "The economic (fuel) surcharge, Appendix 3: 1% to 10% of basic handling by the UAE fuel price, "
+                          "held per flight as dnata bills it (A319 305.84, A320 326.52 from November 2026). The invoice "
+                          "charges {pct} of the turnaround.",
 }
 
 # ------------------------------------------------------------------------------------------------- Biman, Dhaka
@@ -226,6 +231,122 @@ BIMAN_NOTES: dict[str, str] = {}
 # The lines Biman usually writes, at the rates on its forms: a page with no flight in the log starts from these.
 BIMAN_TEMPLATE = [("Basic Ground Handling Charge", "1", "2200"), ("DCS", "0", "0.80"), ("Pax step", "0", "90"), ("Ramp coach", "0", "150"),
                   ("Head set", "1", "136"), ("B/PASS (boarding pass)", "0", "0.05"), ("B/TAG (baggage tag)", "0", "0.06")]
+
+
+# Biman's typed monthly bill (Dhaka): the covering letter, then a row per flight with a column per charge.
+BIMAN_BILL_COLUMNS = [("BASIC", "Basic Ground Handling Charge"), ("DCS", "DCS"), ("HEAD", "Head set"), ("PAX STEP", "Pax step"),
+                      ("RAMP", "Ramp coach"), ("WCHR", "WCHR"), ("AIR", "Air start"), ("TOW", "Extra tow bar"), ("PUSH", "Extra push back"),
+                      ("B/PASS", "B/PASS (boarding pass)"), ("B/TAG", "B/TAG (baggage tag)"), ("TOTAL", "total")]
+
+
+def read_biman_bill(data: bytes) -> dict:
+    """Biman's typed ground handling bill: a row per flight (flight, date, bill form, registration, pax, type) and the
+    charges in columns, placed by where each figure sits under its heading. Quantities from Biman's own rates."""
+    import pdfplumber
+    try:
+        pdf = pdfplumber.open(io.BytesIO(data))
+    except Exception:
+        raise ReadError("The PDF could not be read.") from None
+    text = "\n".join((pg.extract_text() or "") for pg in pdf.pages)
+    if "GROUND HANDLING BILL" not in text.upper() or "BILL FORM" not in text.upper().replace("\n", " "):
+        raise ReadError("This is not Biman's typed ground handling bill.")
+    rates = {name: Decimal(rate) for name, _, rate in BIMAN_TEMPLATE}
+    flights, warnings = [], []
+    col_sum: dict[str, Decimal] = defaultdict(Decimal)
+    total_row = None
+    for pg in pdf.pages:
+        words = pg.extract_words()
+        heads = [w for w in words if w["text"] in ("BASIC", "DCS", "HEAD", "STEP", "RAMP", "WCHR", "AIR", "TOW", "PUSH", "B/PASS", "B/TAG", "TOTAL")
+                 and any(x["text"] == "SL" and abs(x["top"] - w["top"]) < 12 for x in words)]
+        if not heads:
+            continue
+        # Each column starts a little left of its heading (the "$" sign sits there).
+        starts = sorted((w["x0"] - 14, {"STEP": "PAX STEP"}.get(w["text"], w["text"])) for w in heads)
+        head_bottom = max(w["bottom"] for w in words if w["text"] in ("CHARGE", "COACH", "SL", "BASIC")) + 1
+
+        def column(x: float) -> str | None:
+            name = None
+            for x0, n in starts:
+                if x >= x0:
+                    name = n
+            return name
+
+        lines: dict[int, list[dict]] = defaultdict(list)
+        for w in words:
+            if w["top"] > head_bottom:
+                lines[round(w["top"] / 4)].append(w)
+        merged: list[list[dict]] = []
+        for k in sorted(lines):
+            if merged and abs(merged[-1][0]["top"] - lines[k][0]["top"]) < 4:
+                merged[-1].extend(lines[k])
+            else:
+                merged.append(list(lines[k]))
+        for row in merged:
+            row.sort(key=lambda w: w["x0"])
+            texts = [w["text"] for w in row]
+            values: dict[str, Decimal] = {}
+            i = 0
+            while i < len(row):
+                if row[i]["text"] == "$":
+                    col = column(row[i]["x0"] + 14)
+                    j, piece = i + 1, ""
+                    while j < len(row) and row[j]["text"] != "$":
+                        piece += row[j]["text"]
+                        j += 1
+                    if col and re.fullmatch(r"[\d,]+\.\d{2}", piece):
+                        values[col] = _d(piece)
+                    i = j
+                else:
+                    i += 1
+            if texts and texts[0] == "Total":
+                total_row = values
+                continue
+            if len(texts) < 7 or not re.fullmatch(r"\d+", texts[0]) or not re.fullmatch(r"H9\s?\d+", texts[1]):
+                continue
+            day = datetime.strptime(texts[2], "%d.%m.%y").date()
+            items, tot = [], Decimal(0)
+            pax = int(texts[5]) if re.fullmatch(r"\d+", texts[5]) else 0
+            for key, name in BIMAN_BILL_COLUMNS[:-1]:
+                amount = values.get(key)
+                if not amount:
+                    continue
+                rate = rates.get(name)
+                qty = (amount / rate).quantize(Decimal("0.01")) if rate else Decimal(1)
+                if qty == qty.to_integral_value():
+                    qty = qty.to_integral_value()
+                items.append({"no": "", "description": name, "qty": _q(qty), "unit": "", "rate": _m(amount / qty) if qty else _m(amount),
+                              "amount": _m(amount), "vat": "0.00", "remark": ""})
+                col_sum[key] += amount
+                tot += amount
+            if values.get("TOTAL") is not None and tot != values["TOTAL"]:
+                warnings.append(f"{texts[1]} {day:%d %b}: the charges add up to {_m(tot)}, the row's total is {_m(values['TOTAL'])}")
+            col_sum["TOTAL"] += values.get("TOTAL", tot)
+            flights.append({"flight_in": "", "flight_out": _flight(texts[1]), "type": texts[6], "reg": texts[4].replace("-", ""),
+                            "serial": texts[3], "std": day.isoformat(), "atd": None, "pax_in": None, "pax_out": pax,
+                            "items": items, "total": _m(values.get("TOTAL", tot))})
+    pdf.close()
+    if not flights:
+        raise ReadError("No flight rows were found in Biman's bill.")
+    if total_row:
+        for key, _ in BIMAN_BILL_COLUMNS:
+            if key in total_row and (total_row[key] - col_sum.get(key, Decimal(0))).copy_abs() > Decimal("0.005"):
+                warnings.append(f"{key}: the flights add up to {_m(col_sum.get(key, Decimal(0)))}, the Total row says {_m(total_row[key])}")
+    month = re.search(r"FOR THE MONTH OF\s+([A-Z]+)\s+(\d{4})", text.upper())
+    days = sorted(f["std"] for f in flights)
+    if month:
+        first = datetime.strptime(f"1 {month.group(1)} {month.group(2)}", "%d %B %Y").date()
+        p_from, p_to = first.isoformat(), date(first.year, first.month, calendar.monthrange(first.year, first.month)[1]).isoformat()
+    else:
+        p_from, p_to = days[0], days[-1]
+    ref = re.search(r"REF:\s*(\S+)", text)
+    when = re.search(r"Date:\s*(\d{1,2}\s+[A-Za-z]+\s+\d{4})", text)
+    grand = _m(total_row["TOTAL"]) if total_row and "TOTAL" in total_row else _m(col_sum["TOTAL"])
+    letter = re.search(r"Ground Handling Bill USD \$\s*([\d,]+\.\d{2})", text)
+    if letter and _d(letter.group(1)) != _d(grand):
+        warnings.append(f"The letter says USD {letter.group(1)}, the table's total is {grand}")
+    return {"invoice_no": ref.group(1) if ref else "", "invoice_date": when.group(1) if when else "", "period_from": p_from, "period_to": p_to,
+            "summary": [], "grand_total": {"amount": grand, "vat": "0.00", "total": grand}, "flights": flights, "typed_bill": True,
+            "warnings": warnings}
 
 
 def read_form_pages(data: bytes) -> dict:
@@ -255,7 +376,7 @@ def prefill_forms(db: Session, station: Station, kind: str, date_from: date, dat
                                               FlightLog.operating_date >= date_from, FlightLog.operating_date <= date_to)
                       .order_by(FlightLog.operating_date, FlightLog.scheduled_at, FlightLog.flight_number)).scalars().all()
     book = costing.RateBook(db, station.id, date_from, date_to, include_drafts=True) if logs else None
-    kinds = {c.reference: c.invoice_kind for c in book.contracts.values()} if book else {}
+    kinds = _kinds_of(book)
     forms = []
     for i in range(n):
         log = logs[i] if i < len(logs) else None
@@ -360,7 +481,8 @@ def read_matar(data: bytes) -> dict:
             warnings.append(f"{m.group(4)} {day:%d %b}: the charges add up to {_m(sum(_d(i['amount']) for i in items))}, the row's total is {_m(col['total'])}")
         flights.append({"flight_in": _flight(m.group(4)), "flight_out": "", "type": "", "reg": reg,
                         "std": f"{day.isoformat()}T{m.group(2)}", "atd": f"{day.isoformat()}T{m.group(2)}", "pax_in": None,
-                        "pax_out": int(col["pax"]), "transfer": int(col["transfer"]), "items": items, "total": _m(col["total"])})
+                        "pax_out": int(col["pax"]), "transfer": int(col["transfer"]), "transit": int(col["transit"]), "service": m.group(5),
+                        "items": items, "total": _m(col["total"])})
     if not flights:
         raise ReadError("No flight rows were found in MATAR's billing statement.")
     total_row = re.search(r"Total \(QAR\)\s+" + r"\s+".join([num] * 13), text)
@@ -369,6 +491,7 @@ def read_matar(data: bytes) -> dict:
         warnings.append(f"The rows add up to {_m(sum(_d(f['total']) for f in flights))}, the statement's total is {grand}")
     period = re.search(r"From\s+(\d{1,2})-(\d{1,2})\s+(\w{3})\s+(\d{4})", text)
     doc = re.search(r"Doc No:\s*(\S+)", text)
+    inv_date = re.search(r"Date:\s*(\d{1,2}-[A-Za-z]{3}-\d{2,4})", text)
     days = [f["std"][:10] for f in flights]
     if period:
         mon = datetime.strptime(f"1 {period.group(3)} {period.group(4)}", "%d %b %Y")
@@ -376,9 +499,365 @@ def read_matar(data: bytes) -> dict:
         p_to = date(mon.year, mon.month, int(period.group(2))).isoformat()
     else:
         p_from, p_to = min(days), max(days)
-    return {"invoice_no": doc.group(1) if doc else "", "invoice_date": "", "period_from": p_from, "period_to": p_to,
-            "summary": [], "grand_total": {"amount": grand, "vat": "0.00", "total": grand} if grand else None,
+    return {"invoice_no": doc.group(1) if doc else "", "invoice_date": inv_date.group(1) if inv_date else "", "period_from": p_from,
+            "period_to": p_to, "summary": [], "grand_total": {"amount": grand, "vat": "0.00", "total": grand} if grand else None,
             "flights": flights, "warnings": warnings}
+
+
+def read_dxb_airport(data: bytes) -> dict:
+    """Dubai Airports: one PDF holding several tax invoices (PFC, PSSF, API, landing and parking, PSC), each with
+    its detail report: a row per departure (PFC, PSSF, PSC), per movement (API) or per turnaround (landing and
+    parking: arrival and departure with the parking time). Read into one block per flight: the arrival with its
+    landing, parking and API; the departure with its passenger charges and API."""
+    pages = _pdf_pages(data)
+    text = "\n".join(pages)
+    if "Dubai Airports" not in text or "Tax Invoice" not in text:
+        raise ReadError("This is not a Dubai Airports invoice.")
+    rng = re.search(r"Date Range\s*:\s*(\d{2})-([A-Z]{3})-(\d{4}).*?To\s*:\s*(\d{2})-([A-Z]{3})-(\d{4})", text)
+    if not rng:
+        raise ReadError("The invoice period (Date Range) was not found.")
+    p_from = datetime.strptime(f"{rng.group(1)}-{rng.group(2)}-{rng.group(3)}", "%d-%b-%Y").date()
+    p_to = datetime.strptime(f"{rng.group(4)}-{rng.group(5)}-{rng.group(6)}", "%d-%b-%Y").date()
+    money = r"([\d,]+\.\d{2})"
+    warnings: list[str] = []
+
+    def when(dd: str, mm: str, hm: str) -> str:
+        y = p_from.year - 1 if int(mm) == 12 and p_from.month == 1 else p_from.year
+        return f"{y}-{mm}-{dd}T{hm}"
+
+    def fl(x: str) -> str:
+        return "H9" + re.sub(r"\D", "", x)
+
+    # The tax invoices: number, lines (particulars, amount) and the invoice total, in the PDF's order.
+    invoices = []
+    for part in re.split(r"(?=Dubai Airports Corporation)", text):
+        no = re.search(r"Invoice Number\s+(\d+)", part)
+        if not no:
+            continue
+        lines = [(re.sub(r"\s*-?\s*T(?:erminal\s*)?2\b", "", m.group(1).strip()).strip(), _d(m.group(3)))
+                 for m in re.finditer(rf"^(.+?)\s+1\s+{money}\s+{money}\s+(?:\d+%\s+)?[\d,]+\.\d{{2}}\s+{money}$", part, re.M)]
+        sub = re.search(rf"Subtotal\s+{money}", part)
+        invoices.append({"no": no.group(1), "lines": lines, "subtotal": _d(sub.group(1)) if sub else None})
+    inv_date = re.search(r"Invoice Date\s+(\S+)", text)
+    if not invoices:
+        raise ReadError("No tax invoice was found in the file.")
+
+    # One block per turnaround (from the landing and parking report: arrival and departure), else per flight, keyed
+    # by the departure (Dubai bills a period by the departure's time).
+    blocks: list[dict] = []
+    by_time: dict[tuple[str, str], dict] = {}
+
+    def new_block(fin: str, fout: str, ata: str | None, atd: str | None, reg: str) -> dict:
+        b = {"key_time": True, "flight_in": fin, "flight_out": fout, "type": "A320", "reg": reg, "sta": None if atd else ata, "ata": ata,
+             "std": atd, "atd": atd, "pax_in": None, "pax_out": None, "items": [], "total": None}
+        blocks.append(b)
+        if ata:
+            by_time[(fin, ata)] = b
+        if atd:
+            by_time[(fout, atd)] = b
+        return b
+
+    def find(flight: str, t: str, side: str, reg: str) -> dict:
+        return by_time.get((flight, t)) or new_block(flight if side == "in" else "", flight if side == "out" else "",
+                                                     t if side == "in" else None, t if side == "out" else None, reg)
+
+    def add(b: dict, name: str, qty: Decimal, amount: Decimal) -> None:
+        b["items"].append({"no": "", "description": name, "qty": _q(qty), "unit": "", "rate": _m(amount / qty) if qty else _m(amount),
+                           "amount": _m(amount), "vat": "0.00", "remark": ""})
+
+    def section(title: str) -> str:
+        return "\n".join(pg for pg in pages if title in pg)
+
+    def shares(names: list[str]) -> dict[str, Decimal]:
+        """How a detail report's amount splits between the tax invoice's lines (PSC 45 / DCAA 15 / DIWAN 15; API MOF 4 / DOF 1)."""
+        got = {n: a for inv in invoices for n, a in inv["lines"] if n in names}
+        tot = sum(got.values(), Decimal(0))
+        return {n: got.get(n, Decimal(0)) / tot for n in names} if tot else {}
+
+    mv_row = re.compile(rf"^\d+\s+(9N\w+)\s+(HIM\d+A?)\s+(\d{{2}})/(\d{{2}})-(\d{{2}}:\d{{2}})\s+(HIM\d+A?)\s+(\d{{2}})/(\d{{2}})-(\d{{2}}:\d{{2}})\s+"
+                        rf"(\d+):\s*(\d+):\s*(\d+)\s+{money}\s+{money}\s+{money}\s+{money}\s+{money}$", re.M)
+    for m in mv_row.finditer(section("CUSTOMER WISE AIRCRAFT WISE MOVEMENT")):
+        b = new_block(fl(m.group(2)), fl(m.group(6)), when(m.group(3), m.group(4), m.group(5)), when(m.group(7), m.group(8), m.group(9)), m.group(1))
+        b["parking_time"] = f"{int(m.group(10))}:{m.group(11)[-2:]}:{m.group(12)[-2:]}"
+        land, park = _d(m.group(13)), _d(m.group(14))
+        if land:
+            add(b, "Aircraft Landing Fee", Decimal(1), land)
+        if park:
+            add(b, "Aircraft Parking Fee", Decimal(1), park)
+        for amt, name in ((_d(m.group(15)), "SC Fee"), (_d(m.group(16)), "FC Fee")):
+            if amt:
+                add(b, name, Decimal(1), amt)
+    pax_row = re.compile(rf"^\d+\s+(HIM\d+A?)\s+(9N\w+)\s+(\d{{2}})/(\d{{2}})-(\d{{2}}:\d{{2}})\s+(.*?)\s+{money}\s+{money}\s+{money}$", re.M)
+    for title, names in (("AIRCRAFT WISE PFC DETAILS", ["Passenger Facility Fees"]), ("AIRCRAFT WISE PSSF DETAILS", ["PSSF"]),
+                         ("AIRCRAFT WISE PSC DETAILS", ["Passenger Service Charges", "PSCDCAA", "PSCDIWAN"])):
+        split = shares(names) if len(names) > 1 else {names[0]: Decimal(1)}
+        for m in pax_row.finditer(section(title)):
+            count = Decimal(m.group(6).split()[-1])
+            b = find(fl(m.group(1)), when(m.group(3), m.group(4), m.group(5)), "out", m.group(2))
+            b["pax_out"] = int(count)
+            amount = _d(m.group(7))
+            for n, share in split.items():
+                add(b, n, count, (amount * share).quantize(CENT))
+    api_row = re.compile(rf"^\d+\s+(HIM\d+A?)\s+(9N\w+)\s+(\d{{2}})/(\d{{2}})-(\d{{2}}:\d{{2}})\s+(\d+)\s+{money}\s+{money}\s+{money}$", re.M)
+    split = shares(["API - Payable to MOF", "API - Payable to DOF"])
+    for m in api_row.finditer(section("AIRCRAFT WISE API DETAILS")):
+        side = "in" if int(re.sub(r"\D", "", m.group(1))) % 2 else "out"          # H9 765 arrives, H9 766 departs
+        b = find(fl(m.group(1)), when(m.group(3), m.group(4), m.group(5)), side, m.group(2))
+        count, amount = Decimal(m.group(6)), _d(m.group(7))
+        if side == "in":
+            b["pax_in"] = int(count)
+        for n, share in split.items():
+            add(b, n, count, (amount * share).quantize(CENT))
+    flights = []
+    for b in blocks:
+        b["total"] = _m(sum((_d(i["amount"]) for i in b["items"]), Decimal(0)))
+        flights.append(b)
+    flights.sort(key=lambda b: b["std"] or b["sta"] or "")
+    # Check: the flights' lines against each tax invoice line.
+    lines = defaultdict(Decimal)
+    for inv in invoices:
+        for n, a in inv["lines"]:
+            lines[n] += a
+    read = defaultdict(Decimal)
+    for b in flights:
+        for i in b["items"]:
+            read[i["description"]] += _d(i["amount"])
+    for n, a in lines.items():
+        if (read.get(n, Decimal(0)) - a).copy_abs() > Decimal("0.05"):
+            warnings.append(f"{n}: the detail reports add up to {_m(read.get(n, Decimal(0)))}, the tax invoice says {_m(a)}")
+    total = sum(lines.values(), Decimal(0))
+    p_to_day = p_to if p_to.day != p_from.day or p_to.month != p_from.month else p_to
+    return {"invoice_no": "/".join(i["no"] for i in invoices)[:60], "invoice_date": inv_date.group(1) if inv_date else "",
+            "period_from": p_from.isoformat(), "period_to": p_to_day.isoformat(),
+            "summary": [{"description": n, "qty": "1", "rate": _m(a), "amount": _m(a)} for n, a in lines.items()],
+            "grand_total": {"amount": _m(total), "vat": "0.00", "total": _m(total)}, "flights": flights,
+            "invoices": [{"no": i["no"], "lines": [[n, _m(a)] for n, a in i["lines"]]} for i in invoices], "warnings": warnings}
+
+
+def read_pos(data: bytes) -> dict:
+    """Pos Aviation (Kuala Lumpur): the ground handling invoice (GHG) with its charge note report, a row per
+    turnaround (flight in/out, date, type, STA/STD, ATA/ATD, item, SDN, quantity, rate, amount), and the cargo invoice
+    (CGO) with its cargo handling weight report, a row per arriving flight (import, export, mail, total kg, rate)."""
+    pages = _pdf_pages(data)
+    text = "\n".join(pages)
+    if "Pos Aviation" not in text and "POS AVIATION" not in text:
+        raise ReadError("This is not a Pos Aviation invoice.")
+    money = r"([\d,]+\.\d{2})"
+    warnings: list[str] = []
+    invoices = []
+    for pg in pages:
+        no = re.search(r"Invoice No\s*:\s*(\d+)", pg)
+        if not no or "Total Amount" not in pg:
+            continue
+        lines = [(m.group(1).strip(), _d(m.group(2))) for m in
+                 re.finditer(rf"^\d+\s+([A-Z][A-Z &/-]+?)\s+(?:\d+%\s+)?{money}$", pg, re.M)]
+        ref = re.search(r"Document Reference\s*:\s*(\S+)", pg)
+        remark = re.search(r"REMARKS\s*:\s*(.+)", pg)
+        when = re.search(r"Document Date\s*:\s*(\S+)", pg)
+        total = re.search(rf"Total Amount with Tax\s*:\s*{money}", pg)
+        invoices.append({"no": no.group(1), "reference": ref.group(1) if ref else "", "remark": remark.group(1).strip() if remark else "",
+                         "date": when.group(1) if when else "", "lines": lines, "total": _d(total.group(1)) if total else None})
+    if not invoices:
+        raise ReadError("No Pos Aviation invoice page was found.")
+    period = re.search(r"Period\s*:\s*(\d{2}-\w{3}-\d{4})\s+to\s+(\d{2}-\w{3}-\d{4})", text)
+    cg_period = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})\s*-\s*(\d{1,2})/(\d{1,2})/(\d{4})", text)
+    if period:
+        p_from = datetime.strptime(period.group(1), "%d-%b-%Y").date()
+        p_to = datetime.strptime(period.group(2), "%d-%b-%Y").date()
+    elif cg_period:
+        p_from = date(int(cg_period.group(3)), int(cg_period.group(2)), int(cg_period.group(1)))
+        p_to = date(int(cg_period.group(6)), int(cg_period.group(5)), int(cg_period.group(4)))
+    else:
+        raise ReadError("The invoice period was not found.")
+
+    blocks: list[dict] = []
+    ghg_sum = Decimal(0)
+    row = re.compile(rf"^\d+\s+HIMALAYA AIRLINES\s+(H9)(\d+)/(\d+)(\w?)\s+\d\s+(\d{{2}}-\w{{3}}-\d{{4}})\s+(\S+)\s+(\d{{2}}:\d{{2}})/(\d{{2}}:\d{{2}})\s+"
+                     rf"(\d{{2}}:\d{{2}})/(\d{{2}}:\d{{2}})\s+(\S+)\s+\S+\s*\|\s*(.+?)\s+(\d+(?:,\s*\d+)*)\s+(\S+)\s+([\d.]+)\s+MYR\s+{money}\s+{money}$", re.M)
+    for m in row.finditer(text):
+        day = datetime.strptime(m.group(5), "%d-%b-%Y").date().isoformat()
+        qty, rate, amount = _d(m.group(15)), _d(m.group(16)), _d(m.group(17))
+        item = "Basic handling charge" if "BASIC HANDLING" in m.group(12).upper() else m.group(12).strip().title()
+        b = {"flight_in": f"H9{m.group(2)}", "flight_out": f"H9{m.group(3)}", "type": m.group(6), "suffix": m.group(4),
+             "sta": f"{day}T{m.group(7)}", "std": f"{day}T{m.group(8)}", "ata": f"{day}T{m.group(9)}", "atd": f"{day}T{m.group(10)}",
+             "route": m.group(11), "serial": re.sub(r",\s*", ", ", m.group(13)), "pax_in": None, "pax_out": None, "key_time": True,
+             "items": [{"no": "", "description": item, "qty": _q(qty), "unit": m.group(14), "rate": _m(rate), "amount": _m(amount),
+                        "vat": "0.00", "remark": m.group(13)}], "total": None}
+        if (qty * rate - amount).copy_abs() > Decimal("0.01"):
+            warnings.append(f"{b['flight_in']}/{b['flight_out']} {day}: {qty} x {rate} is not {amount}")
+        ghg_sum += amount
+        blocks.append(b)
+    ghg_total = re.search(rf"^TOTAL\s+{money}$", text, re.M)
+    if ghg_total and _d(ghg_total.group(1)) != ghg_sum:
+        warnings.append(f"The charge note rows add up to {_m(ghg_sum)}, its TOTAL is {ghg_total.group(1)}")
+    cargo_sum = Decimal(0)
+    cg = re.compile(r"^\d+\s+H9-0*(\d+)\s+.*?\s(\d{1,2})\s+([A-Z]{3}-[A-Z]{3})\s+([\d,.]+)\s+([\d,.]+)\s+(?:([\d,.]+)\s+)?([\d,.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d,]+\.\d{2})$", re.M)
+    for m in cg.finditer(text):
+        day = date(p_from.year, p_from.month, int(m.group(2))).isoformat()
+        flight = f"H9{m.group(1)}"
+        kg, rate, amount = _d(m.group(7)), _d(m.group(9)), _d(m.group(10))
+        b = next((x for x in blocks if x["flight_in"] == flight and x["sta"][:10] == day), None)
+        if b is None:
+            b = {"flight_in": flight, "flight_out": "", "type": "", "sta": f"{day}T00:00", "std": None, "ata": None, "atd": None,
+                 "route": m.group(3), "pax_in": None, "pax_out": None, "key_time": True, "items": [], "total": None, "cargo_only": True}
+            blocks.append(b)
+        b["cargo"] = {"import": _q(_d(m.group(4))), "export": _q(_d(m.group(5))), "total": _q(kg), "tonnes": m.group(8), "route": m.group(3)}
+        b["items"].append({"no": "", "description": "Cargo handling weight", "qty": _q(kg), "unit": "kg", "rate": _m(rate), "amount": _m(amount),
+                           "vat": "0.00", "remark": ""})
+        if (kg * rate - amount).copy_abs() > Decimal("0.01"):
+            warnings.append(f"Cargo {flight} {day}: {kg} kg x {rate} is not {amount}")
+        cargo_sum += amount
+    cg_total = re.search(rf"TOTAL AMOUNT\s+[\d,.]+\s+[\d,.]+\s+[\d,.]+\s+[\d,.]+\s+[\d.]+\s+{money}", text)
+    if cg_total and _d(cg_total.group(1)) != cargo_sum:
+        warnings.append(f"The cargo rows add up to {_m(cargo_sum)}, the report's total is {cg_total.group(1)}")
+    for inv in invoices:
+        line_sum = sum((a for _, a in inv["lines"]), Decimal(0))
+        if inv["total"] is not None and line_sum != inv["total"]:
+            warnings.append(f"Invoice {inv['no']}: its lines add up to {_m(line_sum)}, its total is {_m(inv['total'])}")
+    if not blocks:
+        raise ReadError("No flight rows were found in Pos Aviation's reports.")
+    for b in blocks:
+        b["total"] = _m(sum((_d(i["amount"]) for i in b["items"]), Decimal(0)))
+    blocks.sort(key=lambda b: b["sta"] or "")
+    total = ghg_sum + cargo_sum
+    inv_total = sum((i["total"] or Decimal(0) for i in invoices), Decimal(0))
+    if inv_total and inv_total != total:
+        warnings.append(f"The invoices total {_m(inv_total)}, the reports {_m(total)}")
+    return {"invoice_no": "/".join(i["no"] for i in invoices), "invoice_date": invoices[0]["date"], "period_from": p_from.isoformat(),
+            "period_to": p_to.isoformat(), "summary": [], "flights": blocks,
+            "grand_total": {"amount": _m(total), "vat": "0.00", "total": _m(total)},
+            "invoices": [{"no": i["no"], "reference": i["reference"], "remark": i["remark"], "date": i["date"],
+                          "lines": [[n, _m(a)] for n, a in i["lines"]], "total": _m(i["total"]) if i["total"] is not None else None}
+                         for i in invoices], "warnings": warnings}
+
+
+# Kuala Lumpur, Malaysia Airports (Sepang): the invoice listing (Excel). Each row is one invoice for one charge over a
+# range of flight dates ("LANDING ( 02 - 06 NOV 2026 )"); the listing gives no flights, so each row is reconciled with the
+# flight log's flights in its own range.
+KLIA_CHARGES = {
+    "LANDING": ("Landing", ["KLIA_LANDING_A319", "KLIA_LANDING_A320"]),
+    "AEROBRIDGE": ("Aerobridge", ["KLIA_PBB", "KLIA_PBB_HOUR"]),
+    "CIC": ("Check-in counter", ["KLIA_CIC", "KLIA_CIC_130"]),
+    "PSC": ("PSC (PSC 62 + additional 5)", ["KLIA_PSC", "KLIA_PSC_ADDL", "KLIA_PSC_TRF_INTL", "KLIA_PSC_TRF_DOM"]),
+    "PSSC": ("PSSC (security 6)", ["KLIA_PSSC"]),
+    "FASS": ("FASS (APSS guard)", ["KLIA_FASS_GUARD", "KLIA_FASS_GUARD_75"]),
+    "PARKING": ("Parking", ["KLIA_PARKING"]),
+    "PBT": ("Passenger bus", ["KLIA_PBT_NB"]),
+}
+
+
+def _service_range(text: str, fallback_year: int) -> tuple[date, date] | None:
+    """"LANDING ( 02 - 06 NOV 2026 )", "FASS (22-31 OCTOBER 2026)", "X (28 OCT - 03 NOV 2026)"."""
+    m = re.search(r"\(\s*(\d{1,2})\s*(?:([A-Z]{3,9})\s*)?-\s*(\d{1,2})\s+([A-Z]{3,9})\s+(\d{4})\s*\)", text.upper())
+    if not m:
+        return None
+    try:
+        mon_to = datetime.strptime(m.group(4)[:3], "%b").month
+        mon_from = datetime.strptime(m.group(2)[:3], "%b").month if m.group(2) else mon_to
+    except ValueError:
+        return None
+    y_to = int(m.group(5))
+    y_from = y_to - 1 if mon_from > mon_to else y_to
+    return date(y_from, mon_from, int(m.group(1))), date(y_to, mon_to, int(m.group(3)))
+
+
+def read_klia_listing(data: bytes) -> dict:
+    try:
+        wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    except Exception:
+        raise ReadError("The file could not be read: save it as .xlsx and try again.") from None
+    rows, warnings, title, listed_total = [], [], "", None
+    for ws in wb.worksheets:
+        head = None
+        for r in ws.iter_rows(max_col=12, values_only=True):
+            vals = list(r)
+            if not head:
+                for v in vals:
+                    if isinstance(v, str) and "Invoice Listing" in v:
+                        title = v.strip()
+                if "Invoice No." in vals and "Invoice Description" in vals:
+                    head = {str(v).strip(): i for i, v in enumerate(vals) if v is not None}
+                continue
+            desc = vals[head["Invoice Description"]] if head.get("Invoice Description") is not None else None
+            amount = vals[head["Outstanding Amount"]] if "Outstanding Amount" in head else None
+            if desc is None:
+                if amount is not None and not vals[head.get("Invoice No.", 0)]:
+                    listed_total = Decimal(str(amount)).quantize(CENT)
+                continue
+            desc = str(desc).strip()
+            charge = next((k for k in KLIA_CHARGES if re.match(rf"{k}\b", desc.upper())), None)
+            rng = _service_range(desc, 0)
+            if rng is None:
+                warnings.append(f"{desc}: the dates were not found; the row is listed but not reconciled")
+            if charge is None:
+                warnings.append(f"{desc}: not a charge the system knows; shown, not reconciled")
+            rows.append({"no": vals[head["#"]] if "#" in head else len(rows) + 1, "invoice_no": str(vals[head["Invoice No."]]),
+                         "document_no": str(vals[head["Document No."]]) if "Document No." in head else "",
+                         "invoice_date": str(vals[head["Invoice Date"]] or ""), "due_date": str(vals[head["Invoice Due Date"]] or ""),
+                         "amount": _m(Decimal(str(amount))), "description": desc, "charge": charge,
+                         "from": rng[0].isoformat() if rng else None, "to": rng[1].isoformat() if rng else None})
+        if rows:
+            break
+    wb.close()
+    if not rows:
+        raise ReadError("This is not Malaysia Airports' invoice listing (no Invoice No. / Invoice Description columns were found).")
+    total = sum((Decimal(r["amount"]) for r in rows), Decimal(0))
+    if listed_total is not None and listed_total != total:
+        warnings.append(f"The rows add up to {_m(total)}, the listing's total is {_m(listed_total)}")
+    ranges = [(r["from"], r["to"]) for r in rows if r["from"]]
+    # Named by its first and last invoice numbers: the 1-15 and 16-end listings of a month are two uploads.
+    return {"invoice_no": f"{rows[0]['invoice_no']}-{rows[-1]['invoice_no']}"[:60], "invoice_date": "",
+            "period_from": min(a for a, _ in ranges), "period_to": max(b for _, b in ranges), "listing": rows, "title": title,
+            "flights": [], "summary": [], "grand_total": {"amount": _m(total), "vat": "0.00", "total": _m(total)}, "warnings": warnings}
+
+
+def listing_view(db: Session, station: Station, kind: str, uploads: list, date_from: date, date_to: date) -> list[dict]:
+    """Each listing row against the flight log's flights in its own date range, priced at the agreement rates."""
+    rows = [(u, r) for u in uploads if u.data.get("listing") for r in u.data["listing"]]
+    rows = [(u, r) for u, r in rows if not r["from"] or (r["from"] <= date_to.isoformat() and r["to"] >= date_from.isoformat())]
+    if not rows:
+        return []
+    lo = min(date.fromisoformat(r["from"]) for _, r in rows if r["from"]) if any(r["from"] for _, r in rows) else date_from
+    hi = max(date.fromisoformat(r["to"]) for _, r in rows if r["to"]) if any(r["to"] for _, r in rows) else date_to
+    logs = db.execute(select(FlightLog).where(FlightLog.station_id == station.id, FlightLog.operating_date >= lo,
+                                              FlightLog.operating_date <= hi)).scalars().all()
+    book = costing.RateBook(db, station.id, lo, hi, include_drafts=True) if logs else None
+    kinds = _kinds_of(book)
+    per_day: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(lambda: [Decimal(0), Decimal(0)]))
+    flights_by_day: dict[str, list[str]] = defaultdict(list)
+    for log in logs:
+        cost = costing.cost_flight(book, log)
+        day = log.operating_date.isoformat()
+        flights_by_day[day].append(log.flight_number)
+        for g in cost["by_contract"]:
+            if kinds.get(g["contract"]) != kind:
+                continue
+            for ln in g["lines"]:
+                per_day[day][ln["service_code"]][0] += Decimal(ln["chargeable"])
+                per_day[day][ln["service_code"]][1] += Decimal(ln["amount"])
+    out = []
+    for u, r in rows:
+        sys_qty = sys_amount = None
+        flights: list[str] = []
+        if r["charge"] and r["from"]:
+            codes = KLIA_CHARGES[r["charge"]][1]
+            sys_qty, sys_amount = Decimal(0), Decimal(0)
+            d = date.fromisoformat(r["from"])
+            while d <= date.fromisoformat(r["to"]):
+                k = d.isoformat()
+                flights += [f"{d:%d %b} {f}" for f in flights_by_day.get(k, [])]
+                for c in codes:
+                    q, a = per_day.get(k, {}).get(c, (Decimal(0), Decimal(0)))
+                    if c != "KLIA_PSC_ADDL":          # the PSC line counts passengers once (62 + 5 on each)
+                        sys_qty += q
+                    sys_amount += a
+                d += timedelta(days=1)
+        amount = Decimal(r["amount"])
+        out.append({**r, "upload": u.invoice_no, "charge_name": KLIA_CHARGES[r["charge"]][0] if r["charge"] else r["description"],
+                    "system_qty": _q(sys_qty) if sys_qty is not None else None, "system_amount": _m(sys_amount) if sys_amount is not None else None,
+                    "difference": _m(amount - sys_amount) if sys_amount is not None else None, "flights": flights,
+                    "flag": sys_amount is None or (amount - sys_amount).copy_abs() >= CENT})
+    return out
 
 
 def read_qas(data: bytes) -> dict:
@@ -468,6 +947,22 @@ def read_qas(data: bytes) -> dict:
             "flights": flights, "warnings": warnings}
 
 
+DXBA_LINES = [
+    ("Passenger Service Charges", ["DXBA_PSC"], False),
+    ("PSCDCAA", ["DXBA_PSC_DCAA"], False),
+    ("PSCDIWAN", ["DXBA_PSC_DIWAN"], False),
+    ("Passenger Facility Fees", ["DXBA_PFC"], False),
+    ("PSSF", ["DXBA_PSSF"], False),
+    ("API - Payable to MOF", ["DXBA_API_MOF"], False),
+    ("API - Payable to DOF", ["DXBA_API_DOF"], False),
+    ("Aircraft Landing Fee", ["DXBA_LANDING_A319", "DXBA_LANDING_A320"], False),
+    ("Aircraft Parking Fee", ["DXBA_PARK_NB_FIRST", "DXBA_PARK_NB_ADDL", "DXBA_PARK_WB_FIRST3", "DXBA_PARK_WB_ADDL"], False),
+    ("Aerobridge", ["DXBA_AEROBRIDGE"], False),
+]
+POS_LINES = [
+    ("Basic handling charge", ["POS_TURN", "POS_TURN_8"], False),
+    ("Cargo handling weight", ["POS_CARGO"], False),
+]
 MATAR_LINES = [
     ("Airport Development Fees", ["MATAR_ADF_DEP", "MATAR_ADF_TRF"], False),
     ("Passenger Facility Charges", ["MATAR_PFC_DEP", "MATAR_PFC_TRF"], False),
@@ -501,25 +996,81 @@ QAS_NOTES = {
 
 
 FORMATS: dict[tuple[str, str], dict] = {
-    ("DOH", "AIRPORT"): {"agent": "MATAR", "reader": read_matar, "lines": MATAR_LINES, "notes": {}, "accept": ".pdf",
+    ("DXB", "AIRPORT"): {"agent": "Dubai Airports", "layout": "dxba", "half": 14, "reader": read_dxb_airport, "lines": DXBA_LINES, "notes": {}, "accept": ".pdf",
+                         "hint": "Dubai Airports' PDF (the tax invoices for PFC, PSSF, API, landing and parking, and PSC, with their detail reports)"},
+    ("KUL", "GROUND_HANDLING"): {"agent": "Pos Aviation", "layout": "pos", "reader": read_pos, "lines": POS_LINES, "notes": {}, "accept": ".pdf",
+                                 "hint": "Pos Aviation's PDF (the ground handling invoice with its charge note report, and the cargo invoice with its "
+                                         "cargo handling weight report)"},
+    ("KUL", "AIRPORT"): {"agent": "Malaysia Airports", "layout": "klia", "reader": read_klia_listing, "lines": [], "notes": {}, "accept": ".xlsx",
+                         "upload_as": "xlsx", "hint": "Malaysia Airports' invoice listing (Excel): a row per invoice, with the charge and its flight dates"},
+    ("DOH", "AIRPORT"): {"agent": "MATAR", "layout": "matar", "reader": read_matar, "lines": MATAR_LINES, "notes": {}, "accept": ".pdf",
                          "hint": "MATAR's billing statement and tax invoice PDF (ADF, PFC, PSSF, landing, parking, PLB, GPU, ACU, FEGP)"},
     ("DOH", "GROUND_HANDLING"): {"agent": "QAS", "reader": read_qas, "lines": QAS_LINES, "notes": QAS_NOTES, "accept": ".pdf",
                                  "hint": "QAS's invoice PDF with its flights and summary"},
-    ("DAC", "GROUND_HANDLING"): {"agent": "Biman", "reader": None, "forms": True, "lines": BIMAN_LINES, "notes": BIMAN_NOTES, "template": BIMAN_TEMPLATE,
-                                 "accept": ".pdf", "hint": "Biman's scanned aircraft handling charges forms (one page per flight)"},
-    ("DXB", "GROUND_HANDLING"): {"agent": "dnata", "reader": read_dnata, "lines": DNATA_LINES, "notes": DNATA_NOTES,
+    ("DAC", "GROUND_HANDLING"): {"agent": "Biman", "layout": "biman", "reader": None, "bill_reader": read_biman_bill, "forms": True, "lines": BIMAN_LINES, "notes": BIMAN_NOTES, "template": BIMAN_TEMPLATE,
+                                 "accept": ".pdf", "hint": "Biman's ground handling bill (the typed monthly bill, or the scanned handwritten forms, one page per flight)"},
+    ("DMM", "AIRPORT"): {"agent": "Dammam Airports", "layout": "daco", "reader": read_daco, "lines": DACO_LINES, "notes": DACO_NOTES,
+                         "accept": ".pdf", "hint": "Dammam Airports' PDF (the month's tax invoices: GPU, bridge, CUTE, passenger "
+                                                   "international, check-in counters, landing and security, VDGS, baggage, with their Invoice Details)"},
+    ("DMM", "GROUND_HANDLING"): {"agent": "SGS", "layout": "sgs", "reader": read_sgs, "lines": SGS_LINES, "notes": SGS_NOTES,
+                                 "accept": ".pdf", "hint": "SGS's PDF (the month's tax invoices: EBT commission, basic handling and extra services)"},
+    ("KTM", "GROUND_HANDLING"): {"agent": "NAC", "layout": "nac", "half": 14, "reader": read_nac, "lines": NAC_LINES, "notes": NAC_NOTES,
+                                 "accept": ".pdf", "hint": "NAC's PDF (the cover letter and tax invoices HO-…; a scan is read from its text layer)"},
+    ("DXB", "GROUND_HANDLING"): {"agent": "dnata", "layout": "dnata", "reader": read_dnata, "lines": DNATA_LINES, "notes": DNATA_NOTES,
                                  "accept": ".pdf", "hint": "dnata's monthly (or weekly / 15-day) tax invoice PDF with its "
                                  "flight and service attachment"},
 }
 
 
+# A station whose own invoice layout is not set up: its invoice is read from a table (Excel, or a PDF with a text
+# table) with a row per service line, as in the template (services.standard_invoice).
+STANDARD_FORMAT = {"accept": ".xlsx,.pdf", "standard": True,
+                   "hint": "the invoice as an Excel file (or a PDF with a text table): a row per service line with Date, Flight, "
+                           "Service, Qty, Rate and Amount. Use the template if the agent's file is not laid out that way"}
+
+
 # ------------------------------------------------------------------------------------------------- the system side
 
-def _pair_key(log: FlightLog, blocks: dict[str, list[dict]]) -> str:
+def _who(db: Session, user_id) -> str:
+    if user_id is None:
+        return ""
+    u = db.get(User, user_id)
+    return u.full_name if u else ""
+
+
+def _kinds_of(book) -> dict[str, str]:
+    """Each contract's invoice kind. Where no contract of the station has one set, they all count as ground handling
+    (the only kind the station then shows)."""
+    kinds = {c.reference: c.invoice_kind for c in book.contracts.values()} if book else {}
+    if kinds and not any(kinds.values()):
+        kinds = {k: "GROUND_HANDLING" for k in kinds}
+    return kinds
+
+
+def _pair_key(log: FlightLog, blocks: dict[str, list[dict]], tz: ZoneInfo | None = None) -> str:
     """The turnaround a flight-log flight belongs to: the invoice's block on that date with this flight in or out,
-    else the flight itself."""
+    else the flight itself. Where the invoice gives times, the block whose time for this flight is nearest the flight
+    log's (within 6 hours, the day before to the day after): a flight after midnight, or two on one date."""
     day = log.operating_date.isoformat()
     fl = _flight(log.flight_number)
+    when = log.actual_at or log.scheduled_at
+    if tz is not None and when is not None:
+        t = when.astimezone(tz).replace(tzinfo=None)
+        best, gap = None, timedelta(hours=6)
+        for d in (log.operating_date - timedelta(days=1), log.operating_date, log.operating_date + timedelta(days=1)):
+            for b in blocks.get(d.isoformat(), []):
+                for side, keys in (("flight_out", ("atd", "std")), ("flight_in", ("ata", "sta"))):
+                    if b.get(side) != fl:
+                        continue
+                    bt = next((b.get(k) for k in keys if b.get(k)), None)
+                    try:
+                        diff = abs(datetime.fromisoformat(bt[:16]) - t) if bt else None
+                    except ValueError:
+                        diff = None
+                    if diff is not None and diff <= gap:
+                        best, gap = b, diff
+        if best is not None:
+            return best["key"]
     for b in blocks.get(day, []):
         if fl in (b["flight_in"], b["flight_out"]):
             return b["key"]
@@ -541,7 +1092,11 @@ def _names(b: dict) -> str:
 
 
 def _block_key(b: dict) -> str:
-    return f"{(b.get('sta') or b.get('std') or '')[:10]}|{_names(b)}"
+    when = b.get("sta") or b.get("std") or ""
+    # Dubai Airports: the same flight numbers can depart twice on one date (02:32 and 23:37): the time tells them apart.
+    # Pos Aviation: two turnarounds of H9 890/891 on 28 Oct, both arriving 17:15, one leaving 18:15, the other 22:30.
+    times = "-".join(x for x in ((b.get("sta") or "")[11:16], (b.get("std") or "")[11:16]) if x)
+    return f"{when[:10]}|{_names(b)}" + (f"|{times}" if b.get("key_time") else "")
 
 
 def build(db: Session, station: Station, kind: str, date_from: date, date_to: date, user_can_drafts: bool = True) -> dict:
@@ -578,10 +1133,14 @@ def build(db: Session, station: Station, kind: str, date_from: date, date_to: da
     by_day: dict[str, list[dict]] = defaultdict(list)
     for b in blocks:
         by_day[b["day"]].append(b)
+    try:
+        tz = ZoneInfo(station.timezone)
+    except Exception:
+        tz = None
 
     # The system: each flight's charges on this invoice, at the agreement rates.
     book = costing.RateBook(db, station.id, date_from, date_to, include_drafts=True) if logs else None
-    kinds = {c.reference: c.invoice_kind for c in book.contracts.values()} if book else {}
+    kinds = _kinds_of(book)
     code_line: dict[str, tuple[str, bool]] = {}
     if fmt:
         for name, codes, typed in fmt["lines"]:
@@ -595,9 +1154,21 @@ def build(db: Session, station: Station, kind: str, date_from: date, date_to: da
     pair_info: dict[str, dict] = {}
     drafts = False
     problems: list[str] = []
+    # An invoice with no dates (standard layout): every flight goes to its one whole-period block.
+    # Several such invoices (each for its own dates): a flight goes to the one whose dates hold it (the shortest first).
+    wholes = [b for b in blocks if b.get("whole_period")] if blocks and all(b.get("whole_period") for b in blocks) else []
+
+    def whole_for(log: FlightLog) -> str | None:
+        if not wholes:
+            return None
+        day = log.operating_date.isoformat()
+        cover = [b for b in wholes if b["day"] <= day <= (b.get("period_to") or "9999")]
+        cover.sort(key=lambda b: (b.get("period_to") or "9999", b["day"]))
+        return (cover or sorted(wholes, key=lambda b: b["day"]))[0]["key"]
+
     for log in logs:
         cost = costing.cost_flight(book, log)
-        pk = _pair_key(log, by_day)
+        pk = whole_for(log) or _pair_key(log, by_day, tz)
         info = pair_info.setdefault(pk, {"flights": [], "types": set(), "log_ids": []})
         info["flights"].append(f"{log.flight_number} {log.route_from}-{log.route_to}")
         info["log_ids"].append(str(log.id))
@@ -689,6 +1260,11 @@ def build(db: Session, station: Station, kind: str, date_from: date, date_to: da
                       "type": (b or {}).get("type") or "/".join(sorted(info.get("types", []))),
                       "sta": (b or {}).get("sta"), "ata": (b or {}).get("ata"), "std": (b or {}).get("std"), "atd": (b or {}).get("atd"),
                       "pax_in": (b or {}).get("pax_in"), "pax_out": (b or {}).get("pax_out"),
+                      "reg": (b or {}).get("reg") or "", "transfer": (b or {}).get("transfer"), "transit": (b or {}).get("transit"),
+                      "service": (b or {}).get("service") or "", "invoice_total": (b or {}).get("total"),
+                      "flight_in": (b or {}).get("flight_in") or "", "flight_out": (b or {}).get("flight_out") or "",
+                      "parking_time": (b or {}).get("parking_time") or "", "invoice_no": (b or {}).get("invoice_no") or "",
+                      "route": (b or {}).get("route") or "", "suffix": (b or {}).get("suffix") or "", "cargo": (b or {}).get("cargo"),
                       "serial": (b or {}).get("serial"), "page": (b or {}).get("page"), "remark": (b or {}).get("remark") or "",
                       "system_amount": _m(sa), "uploaded_amount": _m(ua) if b else None,
                       "flag": bool(uploads) and ((b is None and sa != 0) or (b is not None and pk not in pair_info)
@@ -700,17 +1276,25 @@ def build(db: Session, station: Station, kind: str, date_from: date, date_to: da
         covered = {"from": min(u.period_from for u in uploads).isoformat(), "to": max(u.period_to for u in uploads).isoformat()}
     return {"station": {"id": str(station.id), "code": station.code, "name": station.name}, "kind": kind,
             "kind_label": KIND_LABEL.get(kind, kind), "agent": fmt["agent"] if fmt else None,
-            "format": {"accept": fmt["accept"], "hint": fmt["hint"]} if fmt else None,
+            "layout": fmt.get("layout") if fmt else None, "half": fmt.get("half", 15) if fmt else 15,
+            "format": {"accept": fmt["accept"], "hint": fmt["hint"], "standard": False} if fmt else STANDARD_FORMAT,
             "date_from": date_from.isoformat(), "date_to": date_to.isoformat(),
             "flights_in_log": len(logs), "turnarounds_on_invoice": len(blocks), "covered": covered, "forms_to_confirm": to_confirm,
             "form_lines": [name for name, _, _ in fmt["lines"]] if fmt and fmt.get("forms") else None,
             "uploads": [{"id": str(u.id), "invoice_no": u.invoice_no, "file_name": u.file_name, "period_from": u.period_from.isoformat(),
                          "period_to": u.period_to.isoformat(), "uploaded_at": u.uploaded_at.isoformat(), "warnings": u.warnings,
                          "flights": len(u.data.get("flights", [])), "grand_total": (u.data.get("grand_total") or {}).get("total"),
-                         "forms": u.data.get("forms", False),
-                         "to_confirm": sum(1 for f in u.data.get("flights", []) if f.get("status") == "PREFILLED")}
+                         "forms": u.data.get("forms", False), "invoice_date": u.data.get("invoice_date") or "",
+                         "invoices": u.data.get("invoices") or [], "letter": u.data.get("letter"),
+                         "to_confirm": sum(1 for f in u.data.get("flights", []) if f.get("status") == "PREFILLED"),
+                         "remarks": u.remarks or "", "remarks_by": _who(db, u.remarks_by),
+                         "remarks_at": u.remarks_at.isoformat() if u.remarks_at else None,
+                         "verified": u.verified_at is not None, "verified_by": _who(db, u.verified_by),
+                         "verified_at": u.verified_at.isoformat() if u.verified_at else None}
                         for u in uploads],
             "lines": lines, "pairs": pairs,
+            "log_days": [{"date": log.operating_date.isoformat(), "flight": log.flight_number} for log in logs],
+            "listing": listing_view(db, station, kind, uploads, date_from, date_to) if fmt and fmt.get("layout") == "klia" else [],
             "totals": {"system": _m(totals["system"]), "uploaded": _m(totals["uploaded"]) if uploads else None,
                        "difference": _m(totals["uploaded"] - totals["system"]) if uploads else None},
             "differences": sum(1 for l in lines if l["flag"]), "uses_draft_rates": drafts,
@@ -744,7 +1328,9 @@ def _reason(k, s, u, sys_by_pair, up_by_pair, pair_info, blocks, fmt, turn_rate)
         if sq == uq:
             continue
         label = f"{_day(pk.split('|')[0])} {pk.split('|')[1]}"
-        if pk not in pair_info and uq:
+        if pk not in pair_info and uq and any(b["key"] == pk and b.get("whole_period") for b in blocks):
+            out.append(f"The flight log has none of this service in the invoice's dates (invoice {_q(uq)})")
+        elif pk not in pair_info and uq:
             missing.append(label)
         elif pk not in block_keys and sq:
             extra.append(label)

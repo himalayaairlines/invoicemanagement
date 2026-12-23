@@ -15,7 +15,7 @@ from .config import get_settings
 from .db import SessionLocal
 from .logging_setup import configure_logging, init_sentry, request_id_var
 from .models import JobRun
-from .routers import admin, auth, flight_logs, focs, home, rates, summary, transit
+from .routers import admin, auth, dashboard, discrepancy_record, disputes, flight_logs, focs, home, rates, summary, transit, verified_invoices
 from .storage import get_storage
 
 settings = get_settings()  # raises on invalid configuration, so the process refuses to start
@@ -137,6 +137,6 @@ def client_error(body: ClientError):
 
 
 api = APIRouter(prefix="/api")
-for r in (health, auth.router, home.router, flight_logs.router, rates.router, focs.router, transit.router, summary.router, admin.router):
+for r in (health, auth.router, home.router, flight_logs.router, rates.router, focs.router, transit.router, summary.router, discrepancy_record.router, verified_invoices.router, disputes.router, dashboard.router, admin.router):
     api.include_router(r)
 app.include_router(api)

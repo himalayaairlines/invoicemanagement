@@ -53,7 +53,7 @@ BASIS_TEXT = {"saarc": "Non-transit (SAARC) pax: POB - transit", "connecting": "
 # E5 VAT is a percentage of other taxes: expected on their passengers, at the percentage of their amounts.
 VAT_OF = {"CAAB_E5_BD": ("CAAB_BD",), "CAAB_E5_P7": ("CAAB_P7", "CAAB_P7_NS"), "CAAB_E5_P8": ("CAAB_P8", "CAAB_P8_NS")}
 # What each CAAB document bills: the taxes it covers are compared; the others wait for their own document.
-DOC_CODES = {"P7P8": {"CAAB_P7", "CAAB_P7_NS", "CAAB_P8", "CAAB_P8_NS", "CAAB_E5_P7", "CAAB_E5_P8"},
+DOC_CODES = {"EMB": {"CAAB_BD", "CAAB_E5_BD"}, "P7P8": {"CAAB_P7", "CAAB_P7_NS", "CAAB_P8", "CAAB_P8_NS", "CAAB_E5_P7", "CAAB_E5_P8"},
              "OW": {"CAAB_OW", "CAAB_OW_ASIA", "CAAB_OW_WORLD"}, "FATT": {"CAAB_FATT", "CAAB_FATT_AREA2", "CAAB_FATT_AREA1"}}
 STATUSES = ("OPEN", "INVESTIGATING", "RESOLVED", "ACCEPTED", "DELETED")
 CLOSED = ("RESOLVED", "ACCEPTED", "DELETED")     # off the open list and Home; a deleted one can be put back
@@ -427,6 +427,8 @@ def full_check(db: Session, station: Station, month: date) -> dict:
         x["updated_at"] = r.updated_at.isoformat() if r else None
     issues.sort(key=lambda x: (x["date"], x["flight"], x["level"] != "error"))
     open_ = [x for x in issues if x["status"] not in CLOSED]
+    from . import caab_views
+    result["documents"] = caab_views.views(db, station, month, result)
     result.update(issues=issues, reconciliation=rec,
                   errors=sum(1 for x in issues if x["level"] == "error"),
                   checks=sum(1 for x in issues if x["level"] == "check"),
@@ -446,7 +448,8 @@ def history(db: Session, station: Station, month: date, key: str | None = None) 
     """The audit trail of a month's check: reports and invoice imported, statuses changed (or one discrepancy's)."""
     q = select(AuditLog).where(
         or_(AuditLog.station_id == station.id, AuditLog.entity_id == str(station.id)),
-        AuditLog.action.in_(("transit.imported", "transit.cleared", "tax_invoice.imported", "tax_invoice.removed", "tax_invoice.corrected", "discrepancy.status")),
+        AuditLog.action.in_(("transit.imported", "transit.cleared", "tax_invoice.imported", "tax_invoice.removed", "tax_invoice.corrected", "discrepancy.status",
+                              "caab_rec.changed", "caab_rec.verified")),
         AuditLog.detail["month"].astext == month.isoformat()).order_by(AuditLog.at.desc())
     if key:
         q = q.where(AuditLog.detail["key"].astext == key)

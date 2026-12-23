@@ -10,7 +10,7 @@ from app.services.costing import RateBook, cost_flight
 
 
 def test_tables_are_internally_consistent():
-    for mod, n in ((dxb_airport, 17), (dnata_dxb, 208)):
+    for mod, n in ((dxb_airport, 17), (dnata_dxb, 210)):
         codes = [s[0] for s in mod.SERVICES]
         assert len(codes) == len(set(codes)) == n and all(len(c) <= 24 for c in codes) and set(mod.PRESELECTED) <= set(codes)
         assert all(len(s[1]) <= 30 and len(s[2]) <= 120 and len(s[3]) <= 60 and len(s[4]) <= 40 for s in mod.SERVICES)

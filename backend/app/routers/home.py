@@ -118,6 +118,28 @@ def _transit_work(db, user) -> list[dict]:
     return out
 
 
+def _summary_work(db) -> list[dict]:
+    """Invoices uploaded in the station summary (the last 90 days) whose lines differ from the flight log and that are
+    not verified yet."""
+    from datetime import datetime, timezone
+
+    from ..models import SummaryUpload
+    from ..services import station_summary as ss
+    since = datetime.now(timezone.utc) - timedelta(days=90)
+    out = []
+    ups = db.execute(select(SummaryUpload).where(SummaryUpload.uploaded_at >= since).order_by(SummaryUpload.uploaded_at.desc()).limit(12)).scalars().all()
+    for up in ups:
+        st = db.get(Station, up.station_id)
+        if st is None:
+            continue
+        data = ss.build(db, st, up.kind, up.period_from, up.period_to)
+        if data["differences"] and up.verified_at is None:
+            out.append({"station": {"id": str(st.id), "code": st.code}, "kind": up.kind, "kind_label": ss.KIND_LABEL.get(up.kind, up.kind),
+                        "invoice_no": up.invoice_no or up.file_name, "from": up.period_from.isoformat(), "to": up.period_to.isoformat(),
+                        "lines": data["differences"], "difference": data["totals"]["difference"], "remarks": up.remarks or ""})
+    return out
+
+
 @router.get("/home")
 def home(db: Db, user: CurrentUser):
     caps = capabilities_for(user)
@@ -129,6 +151,7 @@ def home(db: Db, user: CurrentUser):
     if "admin" in caps:
         checklist = _admin_checklist(db, user)
         drafts = db.execute(select(RateVersion).where(RateVersion.status == "DRAFT")).scalars().all()
+        out["summary"] = _summary_work(db)
         out["admin"] = {
             "checklist": checklist, "done": sum(i["done"] for i in checklist), "total": len(checklist),
             "rates_you_can_approve": sum(1 for r in drafts if r.created_by != user.id and not r.source_note.startswith("UNCLEAR")),

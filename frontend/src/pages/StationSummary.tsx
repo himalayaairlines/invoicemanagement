@@ -1,6 +1,16 @@
+import MatarPaper, { type MatarPair } from "./MatarPaper";
+import DubaiAirportsPaper from "./DubaiAirportsPaper";
+import DnataPaper from "./DnataPaper";
+import BimanPaper from "./BimanPaper";
+import PosPaper from "./PosPaper";
+import { DisputeList, NewDispute, type Dispute } from "./Disputes";
+import RaiseDiscrepancy from "./RaiseDiscrepancy";
+import KliaPaper, { type KliaRow } from "./KliaPaper";
+import { DacoPaper, NacPaper, SgsPaper, type BlockPair } from "./MorePapers";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { TRANSIT_SECTORS } from "./StationLog";
 import { api, ApiError, money, qs, saveBlob } from "../api";
 import { Dialog, ErrorState, Loading, useToast } from "../ui";
 
@@ -18,14 +28,16 @@ type Pair = { key: string; date: string; flights: string; in_log: string[]; on_i
   items: { description: string; type: string; system_qty: string | null; system_amount: string | null; uploaded_qty: string | null;
     uploaded_amount: string | null; flag: boolean }[] };
 type Upload = { id: string; invoice_no: string; file_name: string; period_from: string; period_to: string; uploaded_at: string;
-  warnings: string[]; flights: number; grand_total: string | null; forms: boolean; to_confirm: number };
+  warnings: string[]; flights: number; grand_total: string | null; forms: boolean; to_confirm: number;
+  remarks: string; remarks_by: string; remarks_at: string | null; verified: boolean; verified_by: string; verified_at: string | null };
 type FormItem = { description: string; qty: string; rate: string; amount: string };
 type Form = { page: number; status: "PREFILLED" | "ENTERED"; serial: string; flight_out: string; reg: string; type: string; std: string | null;
   items: FormItem[]; form_total: string | null; remark: string; has_image: boolean; checks: string[] };
 type Summary = { station: { id: string; code: string; name: string }; kind: string; kind_label: string; agent: string | null;
-  format: { accept: string; hint: string } | null; date_from: string; date_to: string; flights_in_log: number;
-  turnarounds_on_invoice: number; forms_to_confirm: number; form_lines: string[] | null; covered: { from: string; to: string } | null; uploads: Upload[]; lines: Line[]; pairs: Pair[];
+  format: { accept: string; hint: string; standard?: boolean } | null; date_from: string; date_to: string; flights_in_log: number;
+  turnarounds_on_invoice: number; forms_to_confirm: number; form_lines: string[] | null; covered: { from: string; to: string } | null; uploads: Upload[]; lines: Line[]; pairs: Pair[]; listing?: KliaRow[]; disputes?: Dispute[]; raise_to?: string; currency?: string; log_days?: { date: string; flight: string }[];
   totals: { system: string; uploaded: string | null; difference: string | null }; differences: number; uses_draft_rates: boolean;
+  layout?: string | null; half?: number;
   problems: string[]; warnings: string[]; kinds: { kind: string; label: string; agent: string | null }[];
   uploaded?: { invoice_no: string; period_from: string; period_to: string; flights: number; replaced: boolean } };
 
@@ -46,10 +58,13 @@ export default function StationSummary() {
   const query = qs({ kind, date_from: from, date_to: to });
   const base = `/stations/${stationId}/summary`;
   const q = useQuery({ queryKey: key, enabled: !!stationId && !!from && !!to, queryFn: () => api.get<Summary>(base + query) });
-  const [tab, setTab] = useState<"summary" | "flights">("summary");
+  const [tabPick, setTab] = useState<"auto" | "invoice" | "summary" | "flights">("auto");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [only, setOnly] = useState(false);
+  const [disputing, setDisputing] = useState<Line | null>(null);
+  const [raising, setRaising] = useState<Upload | null>(null);
+  const nav = useNavigate();
   const [checking, setChecking] = useState<{ upload: Upload; page: number } | null>(null);
   const file = useRef<HTMLInputElement>(null);
   const go = (next: Record<string, string>) => setParams({ station: stationId, from, to, kind, ...next });
@@ -69,7 +84,11 @@ export default function StationSummary() {
         if (up) setChecking({ upload: up, page: 1 });
         return;
       }
-      toast(`${f.name}: invoice ${u.invoice_no || ""} read, ${u.flights} turnaround(s) from ${day(u.period_from)} to ${day(u.period_to)}${u.replaced ? ", replacing the earlier upload" : ""}.`);
+      // Reconciled with the flight log of the invoice's own dates: the page moves to them.
+      const moved = u.period_from !== from || u.period_to !== to;
+      toast(`${f.name}: invoice ${u.invoice_no || ""} read, ${u.flights} turnaround(s) from ${day(u.period_from)} to ${day(u.period_to)}${u.replaced ? ", replacing the earlier upload" : ""}.`
+        + (moved ? " Showing those dates against the flight log." : ""));
+      if (moved) go({ from: u.period_from, to: u.period_to });
     } catch (e) { setError(`${f.name}: ${(e as ApiError).message}`); }
     finally { setBusy(false); if (file.current) file.current.value = ""; }
   };
@@ -82,6 +101,8 @@ export default function StationSummary() {
   if (!stationId) return <ErrorState error={new Error("Choose a station first.")} />;
   if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />;
   const d = q.data;
+  // A station whose invoice has its own paper layout opens on it.
+  const tab = tabPick === "auto" ? (d?.layout ? "invoice" : "summary") : tabPick === "invoice" && !d?.layout ? "summary" : tabPick;
   const lines = (d?.lines ?? []).filter((l) => !only || l.flag);
   const pairs = (d?.pairs ?? []).filter((p) => !only || p.flag);
 
@@ -89,21 +110,34 @@ export default function StationSummary() {
     <>
       <div className="page-head">
         <div>
-          <h1>Summary{d ? ` · ${d.station.code}` : ""}</h1>
+          <h1>Invoice reconciliation{d ? ` · ${d.station.code}` : ""}</h1>
           <p className="muted" style={{ margin: 0 }}>
             The flight log of the dates chosen, laid out like {d?.agent ? `${d.agent}'s` : "the handling agent's"} invoice, reconciled with the invoice uploaded.
           </p>
         </div>
         <div className="toolbar">
-          {d && d.kinds.length > 1 && (
-            <select aria-label="Invoice" className="btn" style={{ minHeight: 0 }} value={kind} onChange={(e) => go({ kind: e.target.value })}>
+          {d && (d.kinds.length > 1 || TRANSIT_SECTORS[d.station.code]) && (
+            <select aria-label="Invoice" className="btn" style={{ minHeight: 0 }} value={kind} onChange={(e) => e.target.value === "CAAB"
+              ? nav(`/station/transit-check?station=${d.station.id}&month=${from.slice(0, 7)}`) : go({ kind: e.target.value })}>
               {d.kinds.map((k) => <option key={k.kind} value={k.kind}>{k.label}{k.agent ? ` (${k.agent})` : ""}</option>)}
+              {TRANSIT_SECTORS[d.station.code] && <option value="CAAB">CAAB reconciliation (passenger taxes)</option>}
             </select>)}
           <label className="sr-only" htmlFor="sm-from">From</label>
           <input id="sm-from" type="date" className="fx-date" value={from} onChange={(e) => e.target.value && go({ from: e.target.value })} />
           <span aria-hidden="true">to</span>
           <label className="sr-only" htmlFor="sm-to">To</label>
           <input id="sm-to" type="date" className="fx-date" value={to} onChange={(e) => e.target.value && go({ to: e.target.value })} />
+          {from && (() => {
+            // Invoices billed by half month (e.g. MATAR: 1-15 and 16-end), or the whole month with both halves together.
+            const m = from.slice(0, 7);
+            const last = String(new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0)).getUTCDate()).padStart(2, "0");
+            const h = d?.half ?? 15, hh = String(h).padStart(2, "0"), h1 = String(h + 1).padStart(2, "0");
+            const opts: [string, string, string][] = [[`1-${h}`, `${m}-01`, `${m}-${hh}`], [`${h + 1}-${Number(last)}`, `${m}-${h1}`, `${m}-${last}`],
+              ["Whole month", `${m}-01`, `${m}-${last}`]];
+            return <span className="sm-halves" role="group" aria-label="Period">
+              {opts.map(([label, f, t]) => <button key={label} className="btn-link" aria-pressed={from === f && to === t}
+                onClick={() => go({ from: f, to: t })}>{label}</button>)}</span>;
+          })()}
           <button className="btn" disabled={!d} onClick={() => saveBlob(`${base}/summary.xlsx${query}`, `${d?.station.code}_summary_${from}_${to}.xlsx`)}>Export</button>
           <Link className="btn" to={`/station/flight-log?station=${stationId}`}>Daily flight log</Link>
         </div>
@@ -133,9 +167,10 @@ export default function StationSummary() {
                     {u.forms && <p className={u.to_confirm ? "tc-bad" : "muted"} style={{ margin: "4px 0 0" }}>
                       {u.to_confirm ? `${u.to_confirm} of ${u.flights} form(s) to check: they are not counted until checked.` : `All ${u.flights} forms checked.`}</p>}
                     {u.warnings.length > 0 && <ul className="tc-warn">{u.warnings.map((w) => <li key={w}>{w}</li>)}</ul>}
+                    {u.verified && <p className="sm-verified" style={{ margin: "4px 0 0" }}>✓ Verified by {u.verified_by}</p>}
                     <div className="actions" style={{ justifyContent: "flex-start", marginTop: 6 }}>
                       {u.forms && <button className="btn" onClick={() => setChecking({ upload: u, page: 1 })}>Check forms</button>}
-                      <button className="btn btn-danger" disabled={busy} onClick={() => remove(u)}>Remove</button>
+                      <button className="btn btn-danger" disabled={busy || u.verified} title={u.verified ? "Verified: undo Verified to remove it" : undefined} onClick={() => remove(u)}>Remove</button>
                     </div>
                   </div>))}
                 <p>{d.turnarounds_on_invoice} turnaround(s) in the dates chosen.</p>
@@ -143,7 +178,13 @@ export default function StationSummary() {
               </>}
             {d.format && <>
               <input ref={file} type="file" accept={d.format.accept} hidden onChange={(e) => upload(e.target.files?.[0])} />
-              <button className="btn btn-primary" disabled={busy} onClick={() => file.current?.click()}>{busy ? "Reading…" : "Upload invoice"}</button>
+              <div className="actions" style={{ justifyContent: "flex-start", marginTop: 6 }}>
+                <button className="btn btn-primary" disabled={busy} onClick={() => file.current?.click()}>{busy ? "Reading…" : "Upload invoice"}</button>
+                {d.format.standard && <button className="btn-link" onClick={() => saveBlob(`${base}/template.xlsx${query}`,
+                  `${d.station.code}_${d.kind.toLowerCase()}_invoice_template.xlsx`)}>Download template</button>}
+              </div>
+              {d.format.standard && <p className="muted" style={{ fontSize: 13, marginBottom: 0 }}>
+                Each service line is matched to {d.station.code}'s agreement and reconciled with the flight log: a line that differs is flagged below.</p>}
             </>}
           </section>
         </div>
@@ -161,13 +202,38 @@ export default function StationSummary() {
         {d.warnings.length > 0 && <ul className="tc-warn">{d.warnings.map((w) => <li key={w}>{w}</li>)}</ul>}
 
         <div className="tabs" role="tablist" aria-label="Summary views" style={{ alignItems: "center" }}>
+          {d.layout && <button role="tab" aria-selected={tab === "invoice"} onClick={() => setTab("invoice")}>As on {d.agent}{d.agent?.endsWith("s") ? "'" : "'s"} invoice</button>}
           <button role="tab" aria-selected={tab === "summary"} onClick={() => setTab("summary")}>Summary</button>
           <button role="tab" aria-selected={tab === "flights"} onClick={() => setTab("flights")}>By turnaround</button>
           <label style={{ marginLeft: "auto", display: "flex", gap: 6, alignItems: "center" }}>
             <input type="checkbox" checked={only} onChange={(e) => setOnly(e.target.checked)} /> Differences only</label>
         </div>
 
-        {tab === "summary" ? (
+        {tab === "invoice" && d.layout === "matar" ? (
+          <MatarPaper uploads={d.uploads} pairs={(d.pairs as unknown as MatarPair[]).filter((p) => !only || p.flag)}
+            from={d.date_from} to={d.date_to} />
+        ) : tab === "invoice" && d.layout === "dxba" ? (
+          <DubaiAirportsPaper uploads={d.uploads as unknown as Parameters<typeof DubaiAirportsPaper>[0]["uploads"]}
+            pairs={(d.pairs as unknown as Parameters<typeof DubaiAirportsPaper>[0]["pairs"]).filter((p) => !only || p.flag)}
+            from={d.date_from} to={d.date_to} />
+        ) : tab === "invoice" && d.layout === "dnata" ? (
+          <DnataPaper uploads={d.uploads} pairs={(d.pairs as unknown as Parameters<typeof DnataPaper>[0]["pairs"]).filter((p) => !only || p.flag)}
+            lines={d.lines.filter((l) => !only || l.flag)} from={d.date_from} to={d.date_to} />
+        ) : tab === "invoice" && d.layout === "biman" ? (
+          <BimanPaper uploads={d.uploads} pairs={(d.pairs as unknown as Parameters<typeof BimanPaper>[0]["pairs"]).filter((p) => !only || p.flag)}
+            from={d.date_from} to={d.date_to} />
+        ) : tab === "invoice" && d.layout === "pos" ? (
+          <PosPaper uploads={d.uploads as unknown as Parameters<typeof PosPaper>[0]["uploads"]}
+            pairs={(d.pairs as unknown as Parameters<typeof PosPaper>[0]["pairs"]).filter((p) => !only || p.flag)} from={d.date_from} to={d.date_to} />
+        ) : tab === "invoice" && d.layout === "daco" ? (
+          <DacoPaper uploads={d.uploads as unknown as Parameters<typeof DacoPaper>[0]["uploads"]} pairs={d.pairs as unknown as BlockPair[]} logDays={d.log_days ?? []} />
+        ) : tab === "invoice" && d.layout === "sgs" ? (
+          <SgsPaper uploads={d.uploads as unknown as Parameters<typeof SgsPaper>[0]["uploads"]} pairs={d.pairs as unknown as BlockPair[]} />
+        ) : tab === "invoice" && d.layout === "nac" ? (
+          <NacPaper uploads={d.uploads as unknown as Parameters<typeof NacPaper>[0]["uploads"]} pairs={d.pairs as unknown as BlockPair[]} />
+        ) : tab === "invoice" && d.layout === "klia" ? (
+          <KliaPaper rows={(d.listing ?? []).filter((r) => !only || r.flag)} />
+        ) : tab === "summary" ? (
           <section className="panel" aria-label="Summary">
             <div style={{ overflowX: "auto" }}>
               <table className="table sm-table">
@@ -183,13 +249,14 @@ export default function StationSummary() {
                   {lines.map((l) => (
                     <tr key={l.key} className={l.flag ? "sm-flag" : ""} data-testid="sm-line">
                       <td>{l.flag && <span className="sm-mark" title="Difference">!</span>}{l.description}</td><td>{l.type}</td>
-                      <td className="num">{l.system?.qty ?? "–"}</td><td className="num">{l.system?.rate ? money(l.system.rate) : "–"}</td>
+                      <td className="num">{l.system?.qty ?? "–"}</td><td className="num">{l.system?.rate ? l.system.rate.split("/").map(money).join(" / ") : "–"}</td>
                       <td className="num">{l.system ? money(l.system.amount) : "–"}</td>
-                      <td className="num">{l.uploaded?.qty ?? "–"}</td><td className="num">{l.uploaded?.rate ? money(l.uploaded.rate) : "–"}</td>
+                      <td className="num">{l.uploaded?.qty ?? "–"}</td><td className="num">{l.uploaded?.rate ? l.uploaded.rate.split("/").map(money).join(" / ") : "–"}</td>
                       <td className="num">{l.uploaded ? money(l.uploaded.amount) : "–"}</td>
                       <td className="num sm-diff">{signed(l.difference?.qty)}</td><td className="num sm-diff">{signedMoney(l.difference?.amount)}</td>
                       <td className="sm-expl">{l.flag || l.explanation ? <Explain line={l} base={base} kind={kind} from={from} to={to}
                         onSaved={(data) => { qc.setQueryData(key, data); toast("Explanation saved."); }} /> : null}
+                        {l.flag && d.uploads.length > 0 && <button className="btn-link sm-dispute" onClick={() => setDisputing(l)}>Dispute with the agent</button>}
                         {l.remarks.length > 0 && <details><summary className="muted">Invoice remarks ({l.remarks.length})</summary>
                           <ul className="sm-remarks">{l.remarks.map((r) => <li key={r}>{r}</li>)}</ul></details>}</td>
                     </tr>))}
@@ -234,6 +301,27 @@ export default function StationSummary() {
             </div>
           </section>
         )}
+        {disputing && <NewDispute uploads={d.uploads} line={`${disputing.description}${disputing.type ? ` (${disputing.type})` : ""}`}
+          amount={Number(disputing.difference?.amount ?? 0) > 0 ? Number(disputing.difference!.amount).toFixed(2) : ""}
+          reason={disputing.explanation || disputing.reason || ""} onClose={() => setDisputing(null)} onDone={() => q.refetch()} />}
+        {raising && <RaiseDiscrepancy upload={raising} lines={d.lines.filter((l) => l.flag)} station={d.station.code}
+          raiseTo={d.raise_to ?? d.agent ?? ""} currency={d.currency ?? ""} path={`${base}/upload/${raising.id}/raise${query}`}
+          onClose={() => setRaising(null)} onDone={() => q.refetch()} />}
+        {(d.disputes ?? []).length > 0 && (
+          <section className="panel sm-side sm-verify" aria-label="Disputes">
+            <h2 className="panel-title">Disputes with the agent</h2>
+            <DisputeList rows={d.disputes ?? []} onChanged={() => q.refetch()} />
+          </section>)}
+        {d.uploads.length > 0 && (
+          <section className="panel sm-side sm-verify" aria-label="Invoice verification">
+            <h2 className="panel-title">Verification</h2>
+            {d.uploads.map((u) => (
+              <div key={u.id}>
+                {d.uploads.length > 1 && <p style={{ margin: "6px 0 0" }}><strong>{u.invoice_no || u.file_name}</strong></p>}
+                <UploadReview key={`${u.id}${u.remarks}${u.verified}`} u={u} onRaise={() => setRaising(u)}
+                  save={(body) => api.put<Summary>(`${base}/upload/${u.id}/review${query}`, body).then(() => q.refetch()).then(() => undefined)} />
+              </div>))}
+          </section>)}
       </>}
     </>
   );
@@ -361,4 +449,38 @@ function CheckForms({ upload, start, base, query, lines, onClose, onSaved }: { u
       </div>}
     </Dialog>
   );
+}
+
+const QUICK = ["Discrepancy: raised with the agent", "Waiting for email confirmation", "Waiting for a revised invoice", "Checked, no discrepancy"];
+
+/** The verification staff's check of an uploaded invoice: remarks and Verified. */
+function UploadReview({ u, save, onRaise }: { u: Upload; save: (b: { remarks: string; verified: boolean }) => Promise<void>; onRaise: () => void }) {
+  const [text, setText] = useState(u.remarks);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const when = (iso: string | null) => iso ? new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+  const run = async (verified: boolean, remarks = text) => {
+    setBusy(true); setErr("");
+    try { await save({ remarks, verified }); } catch (e) { setErr((e as ApiError).message); } finally { setBusy(false); }
+  };
+  const changed = text.trim() !== u.remarks;
+  return (
+    <div className={`sm-review${u.verified ? " is-verified" : ""}`}>
+      <label className="sm-review-label" htmlFor={`rm-${u.id}`}>Remarks <span className="muted" style={{ fontWeight: 400 }}>(optional)</span></label>
+      <textarea id={`rm-${u.id}`} rows={2} value={text} disabled={busy} maxLength={2000}
+        placeholder="A discrepancy, waiting for email confirmation, a message for the team…" onChange={(e) => setText(e.target.value)} />
+      <div className="sm-quick">{QUICK.map((qk) => <button key={qk} type="button" className="btn-link" disabled={busy}
+        onClick={() => setText(text.trim() ? `${text.trim()}. ${qk}` : qk)}>{qk}</button>)}</div>
+      {u.remarks && !changed && <p className="muted" style={{ margin: "2px 0 0" }}>Remarks by {u.remarks_by}, {when(u.remarks_at)}</p>}
+      {err && <p className="tc-bad" style={{ margin: "4px 0 0" }}>{err}</p>}
+      <div className="actions" style={{ justifyContent: "flex-start", marginTop: 6 }}>
+        <button className="btn" disabled={busy || !changed} onClick={() => run(u.verified)}>Save remarks</button>
+        {u.verified
+          ? <><span className="sm-verified">✓ Verified by {u.verified_by}, {when(u.verified_at)}</span>
+            <button className="btn-link" disabled={busy} onClick={() => run(false)}>Undo verified</button></>
+          : <button className="btn btn-ok" disabled={busy} title="The invoice is checked"
+              onClick={() => run(true)}>Verified</button>}
+        <button className="btn btn-raise" disabled={busy} onClick={onRaise}>Raise discrepancy</button>
+      </div>
+    </div>);
 }

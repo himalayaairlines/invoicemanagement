@@ -23,7 +23,7 @@ that document are signed off.
 | --- | --- |
 | `backend/` | FastAPI API, SQLAlchemy models, Alembic migrations, Celery worker, tests |
 | `frontend/` | React + TypeScript application, Nginx config for the image, Playwright workflows |
-| `docker-compose.yml` | The real system on one PC or local server: starts empty, first-run setup, HTTP on port 8095 |
+| `docker-compose.yml` | The real system on one PC or local server: starts empty, first-run setup, HTTP on port 8085 |
 | `docker-compose.demo.yml` | Demo with invented sample data and one-click sign-in, port 8096; also used by CI |
 | `docker-compose.prod.yml` | Production stack (HTTPS, private database and Redis, persistent volumes, health checks) |
 | `deploy/nginx/prod.conf` | Production Nginx configuration |
@@ -37,7 +37,7 @@ Requires Docker Desktop, running.
 
 | To | Do | Address |
 | --- | --- | --- |
-| Start the **real** system | double-click `start.cmd` | http://localhost:8095 |
+| Start the **real** system | double-click `start.cmd` | http://localhost:8085 |
 | Stop it (data is kept) | `stop.cmd` | |
 | Back it up | `backup.cmd` (writes to `backups\`; copy that folder elsewhere) | |
 | Try the **demo** with sample data | `start-demo.cmd` / `stop-demo.cmd` | http://localhost:8096 |

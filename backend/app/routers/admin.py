@@ -277,7 +277,8 @@ def _contract(c: Contract) -> dict:
             "active": c.active, "payment_terms_days": c.payment_terms_days,
             "escalation_min_pct": str(c.escalation_min_pct) if c.escalation_min_pct is not None else None, "notes": c.notes,
             "tax_name": c.tax_name, "tax_pct": f"{c.tax_pct.normalize():f}" if c.tax_pct is not None else None,
-            "invoice_kind": c.invoice_kind}
+            "invoice_kind": c.invoice_kind,
+            "guarantee_until": c.guarantee_until.isoformat() if c.guarantee_until else None, "guarantee_note": c.guarantee_note}
 
 
 @router.get("/admin/contracts")
@@ -309,6 +310,8 @@ class ContractPatch(BaseModel):
     escalation_min_pct: Decimal | None = Field(default=None, ge=0, le=100, decimal_places=2)
     notes: str | None = Field(default=None, max_length=600)
     invoice_kind: str | None = Field(default=None, pattern="^(|AIRPORT|GROUND_HANDLING)$")
+    guarantee_until: date | None = None
+    guarantee_note: str | None = Field(default=None, max_length=200)
 
 
 @router.patch("/admin/contracts/{contract_id}")
@@ -318,7 +321,7 @@ def update_contract(contract_id: uuid.UUID, body: ContractPatch, db: Db, user: U
         raise HTTPException(404, "Not found")
     changes = body.model_dump(exclude_unset=True)
     for k, v in changes.items():
-        if k in ("active", "notes", "tax_name", "invoice_kind") and v is None:
+        if k in ("active", "notes", "tax_name", "invoice_kind", "guarantee_note") and v is None:
             continue
         setattr(contract, k, v)
     audit(db, user, "contract.updated", "contract", contract.id, contract.station_id, **changes)

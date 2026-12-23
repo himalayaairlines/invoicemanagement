@@ -12,6 +12,8 @@ type CheckItem = { key: string; title: string; done: boolean; detail: string; li
 type HomeData = {
   role: string; first_name: string;
   flights?: StationWork[];
+  summary?: { station: { id: string; code: string }; kind: string; kind_label: string; invoice_no: string; from: string; to: string;
+    lines: number; difference: string | null; remarks?: string }[];
   transit?: { station: { id: string; code: string }; month: string; errors: number; days: number; invoice?: number }[];
   admin?: { checklist: CheckItem[]; done: number; total: number; rates_you_can_approve: number; failed_jobs: number };
 };
@@ -114,6 +116,14 @@ function buildTasks(d: HomeData) {
         : `Transit and point-to-point passengers at ${x.station.code} do not match H9's reports for ${month}`}
       detail={[x.days ? `On ${x.days} day(s).` : "", x.invoice ? `${x.invoice} on the CAAB invoice.` : "", "Open ones are listed until resolved or accepted."].filter(Boolean).join(" ")}
       action="See the discrepancies" />);
+  }
+  for (const x of d.summary ?? []) {
+    const dd = (iso: string) => new Date(iso + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    t.push(<Task key={`sm${x.station.id}${x.kind}${x.invoice_no}${x.from}`} tone="urgent" count={x.lines}
+      to={`/station/summary?station=${x.station.id}&kind=${x.kind}&from=${x.from}&to=${x.to}`}
+      title={`${x.station.code} ${x.kind_label.toLowerCase()} ${x.invoice_no} does not match the flight log`}
+      detail={`${dd(x.from)} to ${dd(x.to)}: ${x.lines} service line(s) differ${x.difference ? ` (difference ${Number(x.difference).toLocaleString("en-US", { minimumFractionDigits: 2 })})` : ""}.${x.remarks ? ` Remarks: ${x.remarks}` : " Not verified yet."}`}
+      action="See the summary" />);
   }
   if (d.admin?.rates_you_can_approve) t.push(<Task key="ra" tone="urgent" count={d.admin.rates_you_can_approve} to="/admin/rates" title="Contract rate(s) entered by another administrator, waiting for your approval" detail="Check them against the signed agreement first." action="Review rates" />);
   if (d.admin?.failed_jobs) t.push(<Task key="fj" tone="urgent" count={d.admin.failed_jobs} to="/admin/jobs" title="Background job(s) failed" action="View and retry" />);

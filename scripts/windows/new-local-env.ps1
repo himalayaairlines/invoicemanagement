@@ -21,7 +21,7 @@ $lines = @(
   "SECRET_KEY=$(New-Secret 32)",
   "DB_PASSWORD=$(New-Secret 18)",
   "SETUP_CODE=$code",
-  "WEB_PORT=8095"
+  "WEB_PORT=8085"
 )
 Set-Content -Path $envFile -Value $lines -Encoding ascii
 Set-Content -Path (Join-Path $root 'setup-code.txt') -Encoding ascii -Value @(
@@ -29,6 +29,6 @@ Set-Content -Path (Join-Path $root 'setup-code.txt') -Encoding ascii -Value @(
   "",
   "    $code",
   "",
-  "Open http://localhost:8095 and enter this code with your name, email and a password.",
+  "Open http://localhost:8085 and enter this code with your name, email and a password.",
   "It works only once, while the system has no users. Delete this file after setup."
 )

@@ -1,5 +1,5 @@
 # The REAL system for use on one computer or a local server: starts EMPTY, no demo data, no demo sign-in.
-# http://localhost:8095   Start with start.cmd, which creates .env (setup code, secret key, database password)
+# http://localhost:8085   Start with start.cmd, which creates .env (setup code, secret key, database password)
 # on first run. The first person to open the page creates the administrator with the code in setup-code.txt.
 # For a production server with HTTPS use docker-compose.prod.yml instead (docs/DEPLOYMENT.md).
 name: afin-local
@@ -84,7 +84,7 @@ services:
   web:
     build: ./frontend
     restart: unless-stopped
-    ports: ["${WEB_PORT:-8095}:80"]   # 8095 is free of the other projects on this PC
+    ports: ["${WEB_PORT:-8085}:80"]   # 8085 (moved from 8095 on 15 Dec 2026)
     depends_on:
       api: { condition: service_healthy }
 

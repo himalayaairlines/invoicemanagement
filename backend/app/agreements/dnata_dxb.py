@@ -10,8 +10,9 @@ How each clause is held:
 - 1.10 unscheduled offloading: 100%; 1.11 short-notice cancellation: 30% / 40% / 50%.
 - 1.13 late arrival: 10% / 30% / 40% / 50% by length of delay; 1.14 grounded an hour or more longer than
   scheduled: 15% per hour, capped at 3 hours (enter the hours, at most 3).
-- 1.15 ferry-leg rebates (25% / 50%) and Appendix 3 economic surcharge (1% to 10% by UAE fuel price): not
-  automatic; type the amount on the turnround line.
+- 1.15 ferry-leg rebates (25% / 50%): not automatic; type the amount on the turnround line.
+- Appendix 3 economic surcharge (1% to 10% by UAE fuel price): held per flight as dnata bills it, A319 AED 305.84 and
+  A320 AED 326.52 from November 2026 (4% of the turnround); when dnata changes it, enter the new rate.
 - Price list: "equipment/labour hourly chargeable unit is 30 minutes or part thereof with a minimum charge of
   one hour" (held with a one-hour minimum); equipment on standby and not used is charged 50% (type the amount).
 - Items "by separate agreement" are on quotation. One-time fees (APP, API, IET link and so on) are services too.
@@ -61,6 +62,7 @@ SYSTEMS = "Systems and messages"
 
 Y1, Y2, Y3 = (date(2024, 12, 15), date(2025, 11, 30)), (date(2025, 12, 1), date(2026, 11, 30)), (date(2026, 12, 1), END)
 TURNS = "DN_TURN_A320,DN_TURN_A319"
+ECON_FROM = date(2026, 11, 1)
 HOUR = "per hour or part thereof"
 PL = "price list"
 
@@ -81,6 +83,9 @@ SERVICES = [
     # Annex B Paragraph 1: handling charges per turnround and what is worked out from them
     ("DN_TURN_A320", "B 1.2", "Handling charge per turnround A320 (180Y)", "per turnround", TURN, None, years("7813", "8163", "8408"), {}),
     ("DN_TURN_A319", "B 1.2", "Handling charge per turnround A319 (144Y)", "per turnround", TURN, None, years("7319", "7646", "7876"), {}),
+    # Appendix 3 economic surcharge, as dnata bills it per flight (from November 2026; change the rate when dnata does)
+    ("DN_ECON_A319", "B App. 3", "Economic surcharge A319", "per flight", SURCHARGE, None, [("305.84", ECON_FROM, END, None, None)], {}),
+    ("DN_ECON_A320", "B App. 3", "Economic surcharge A320", "per flight", SURCHARGE, None, [("326.52", ECON_FROM, END, None, None)], {}),
     ("DN_TECH_LANDING", "B 1.5, 1.7", "Technical landing, tail swap or return to ramp with change of load (50%)", "per landing", SURCHARGE, None, [], pct("50")),
     ("DN_OFFLOAD", "B 1.10", "Unscheduled offloading of loaded passengers, cargo, baggage or mail (100%)", "per flight", SURCHARGE, None, [], pct("100")),
     ("DN_CANCEL_96H", "B 1.11", "Cancellation notified 96 to 12 hours before STA (30%)", "per cancelled flight", SURCHARGE, None, [], pct("30")),
@@ -302,7 +307,7 @@ for _airport, _rows in (("DXB", DXB_DELIVERY), ("DWC", DWC_DELIVERY)):
 
 # The lines of dnata's invoice (October 2026), in its order: already on every new Dubai flight at quantity 0.
 PRESELECTED = [
-    "DN_TURN_A319", "DN_TURN_A320", "DN_INAD", "DN_INAD_MEAL", "DN_WCHR_PSM", "DN_BRS", "DN_BAG_STANDBY", "DN_UMNR",
+    "DN_TURN_A319", "DN_TURN_A320", "DN_ECON_A319", "DN_ECON_A320", "DN_INAD", "DN_INAD_MEAL", "DN_WCHR_PSM", "DN_BRS", "DN_BAG_STANDBY", "DN_UMNR",
     "DN_LATE_16", "DN_LATE_60", "DN_LATE_121", "DN_LATE_241", "DN_LEFT_BEHIND", "DN_BAG_SEGREGATION", "DN_WCHR_NO_PSM",
     "DN_OFFLOAD_TRANSPORT", "DN_CANCEL_96H", "DN_CANCEL_12H", "DN_CANCEL_6H", "DN_GPU_NB", "DN_ACU_NB", "DN_GROUNDED",
     "DN_FIXED_GPU_SUPPORT", "DN_AVI_DEP", "DN_TOILET_NB", "DN_ASU_NB_STANDBY", "DN_PAX_BUS", "DN_GEN_DEC", "DN_CREW_BUS",
@@ -312,6 +317,7 @@ PRESELECTED = [
 # The invoice's own wording for its lines.
 INVOICE_NAMES = {
     "DN_TURN_A319": "Turnaround handling A319", "DN_TURN_A320": "Turnaround handling A320",
+    "DN_ECON_A319": "Economic Surcharge (A319)", "DN_ECON_A320": "Economic Surcharge (A320)",
     "DN_INAD": "Inadmissible pax handling", "DN_INAD_MEAL": "Meals for inadmissible pax", "DN_WCHR_PSM": "Normal wheelchair",
     "DN_BRS": "Baggage reconciliation system, outbound and transfer bag", "DN_BAG_STANDBY": "Airside offloading of no-show pax baggage",
     "DN_UMNR": "Unaccompanied minor", "DN_LATE_16": "Late arrival charges, 16 to 59 min (10%)",

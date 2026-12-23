@@ -315,6 +315,33 @@ def load_biman_october() -> None:
         print(f"setup-dac: Biman's October 2026 forms loaded into the summary ({len(forms)} forms)", flush=True)
 
 
+def load_discrepancy_record() -> None:
+    """The admin team's discrepancy record sheet (Jan 2024 to Nov 2026, sent 15 Dec 2026), loaded once into the record.
+    Not loaded again once the record has rows or the sheet was imported."""
+    from pathlib import Path
+
+    from .models import AuditLog, DiscrepancyRecord
+    from .services import discrepancy_record as dr
+
+    path = Path(__file__).parent / "data" / "discrepancy_record_dec2026.xlsx"
+    if not path.exists():
+        return
+    with session_scope() as db:
+        if db.execute(select(DiscrepancyRecord.id).limit(1)).first() or db.execute(
+                select(AuditLog.id).where(AuditLog.action == "discrepancy_record.imported").limit(1)).first():
+            return
+        admin = db.execute(select(User).where(User.role == "ADMIN", User.is_demo.is_(False), User.active.is_(True))
+                           .order_by(User.created_at)).scalars().first()
+        if admin is None:
+            return
+        rows, warnings = dr.read_excel(path.read_bytes())
+        for row in rows:
+            db.add(DiscrepancyRecord(**row, created_by=admin.id, updated_by=admin.id))
+        audit(db, admin, "discrepancy_record.imported", "discrepancy_record", None, file="Discrepancy_record_1.xlsx",
+              rows=len(rows), added=len(rows), warnings=len(warnings), via="setup (sent 15 Dec 2026)")
+        print(f"setup: discrepancy record loaded ({len(rows)} rows)", flush=True)
+
+
 def setup_dmm() -> None:
     """Dammam: the airport invoice (DACO) and the ground handling invoice (Saudi Ground Services)."""
     from .agreements import daco_dmm, sgs_dmm
@@ -345,7 +372,7 @@ def main() -> None:
             setup_ktm()
         except Exception as exc:  # the system must still start
             print(f"setup-ktm: failed ({exc}); the system starts anyway", flush=True)
-        for step in (setup_doh, setup_kul, setup_dxb, setup_dmm, setup_dac, load_biman_october, setup_ruh, setup_phh, move_arrival_services):
+        for step in (setup_doh, setup_kul, setup_dxb, setup_dmm, setup_dac, load_biman_october, load_discrepancy_record, setup_ruh, setup_phh, move_arrival_services):
             try:
                 step()
             except Exception as exc:  # the system must still start

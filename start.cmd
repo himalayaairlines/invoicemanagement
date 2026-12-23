@@ -1,5 +1,5 @@
 @echo off
-rem Starts the REAL system (empty at first, no demo data) on http://localhost:8095.
+rem Starts the REAL system (empty at first, no demo data) on http://localhost:8085.
 cd /d "%~dp0"
 echo [%date% %time%] Starting the system. > start-log.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\new-local-env.ps1 >> start-log.txt 2>&1
@@ -21,6 +21,6 @@ set code=%errorlevel%
 docker compose ps >> start-log.txt 2>&1
 echo EXIT_CODE=%code% >> start-log.txt
 if not "%code%"=="0" (echo Start failed. See start-log.txt & pause & exit /b 1)
-echo Started: http://localhost:8095
+echo Started: http://localhost:8085
 if exist setup-code.txt (echo First time? Your setup code is in setup-code.txt & start "" notepad setup-code.txt)
-start "" http://localhost:8095
+start "" http://localhost:8085

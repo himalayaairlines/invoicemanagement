@@ -9,8 +9,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ..deps import Db, audit, ensure_scope, require
-from ..models import DiscrepancyReview, Station, TaxInvoice, TransitImport, User
-from ..services import caab_invoices, pdf_tables, tax_reconcile, transit_check
+from ..models import CaabRecRow, DiscrepancyReview, Station, TaxInvoice, TransitImport, User
+from ..services import caab_invoices, caab_reconcile, pdf_tables, tax_reconcile, transit_check
 from ..storage import read_upload
 
 router = APIRouter(prefix="/stations/{station_id}/transit-check", tags=["transit"])
@@ -111,7 +111,7 @@ def invoice_template(station_id: uuid.UUID, month: str, db: Db, user: User = req
 
 @router.post("/{month}/invoice")
 async def import_invoice(station_id: uuid.UUID, month: str, db: Db, file: UploadFile = File(...),
-                         invoice_no: str = Form(""), user: User = require("transit.import")):
+                         invoice_no: str = Form(""), expect: str = Form(""), user: User = require("transit.import")):
     """A CAAB document for the month: the P7/P8 bill, the OW or FATT sheet (scans are read), or another invoice laid
     out as the template. A month keeps one document of each kind; importing one again replaces it."""
     station = _station(db, user, station_id)
@@ -127,6 +127,11 @@ async def import_invoice(station_id: uuid.UUID, month: str, db: Db, file: Upload
         except caab_invoices.ReadError as e:
             raise HTTPException(422, {"message": str(e), "month": e.month.strftime("%Y-%m") if e.month else None}) from None
         await file.seek(0)
+    if expect and expect in caab_invoices.KIND_LABEL and (doc is None or doc["kind"] != expect):
+        # Imported in one document's box: it must be that document.
+        found = f"CAAB's {caab_invoices.KIND_LABEL[doc['kind']]}" if doc is not None else "not a CAAB document the system knows"
+        raise HTTPException(422, f"{file.filename or 'This file'} is {found}, not the {caab_invoices.KIND_LABEL[expect]}. "
+                                 "Import it in its own box.")
     if doc is not None:
         kind, details, warnings, number = doc["kind"], doc["details"], doc["warnings"], doc["invoice_no"]
         doc_month = doc["month"] or m
@@ -190,6 +195,17 @@ def correct_invoice(station_id: uuid.UUID, month: str, kind: str, body: DetailsI
 
 
 def _clean_details(kind: str, d: dict) -> dict:
+    if kind == "EMB":
+        flights = []
+        for f in d["flights"]:
+            row = {"date": date.fromisoformat(f["date"]).isoformat(), "flight": str(f["flight"]).strip().upper()[:12]}
+            for k in ("pax", "infant", "transit", "others", "fee"):
+                row[k] = int(f[k])
+                if row[k] < 0:
+                    raise ValueError
+            row["amount"] = f"{float(f['amount']):.2f}"
+            flights.append(row)
+        return {**d, "flights": flights, "vat": f"{float(d['vat']):.2f}"}
     if kind == "P7P8":
         flights = []
         for f in d["flights"]:
@@ -214,7 +230,7 @@ def _clean_details(kind: str, d: dict) -> dict:
 
 
 def _changes(kind: str, before: dict, after: dict) -> list[str]:
-    key, items = ("flights", lambda r: f"{r['flight']} {r['date']}") if kind == "P7P8" else ("day_rows", lambda r: f"day {r['day']}")
+    key, items = ("flights", lambda r: f"{r['flight']} {r['date']}") if kind in ("P7P8", "EMB") else ("day_rows", lambda r: f"day {r['day']}")
     old = {items(r): r for r in before.get(key, [])}
     out = []
     for r in after.get(key, []):
@@ -342,3 +358,80 @@ def report(station_id: uuid.UUID, month: str, db: Db, user: User = require("flig
     data = tax_reconcile.report_xlsx(station, m, tax_reconcile.full_check(db, station, m))
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="{station.code}_CAAB_reconciliation_{m:%Y-%m}.xlsx"'})
+
+
+# ------------------------------------------------------------------------------- the CAAB passenger reconciliation
+
+class RecSystemIn(BaseModel):
+    pob: int | None = Field(None, ge=0, le=1000)
+    non_saarc: int | None = Field(None, ge=0, le=1000)
+    saarc: int | None = Field(None, ge=0, le=1000)
+
+
+class RecManualIn(BaseModel):
+    """H9's and CAAB's figures entered by hand (each None = not entered)."""
+    h9_pob: int | None = Field(None, ge=0, le=1000)
+    h9_non_saarc: int | None = Field(None, ge=0, le=1000)
+    caab_total: int | None = Field(None, ge=0, le=1000)
+    caab_area1: int | None = Field(None, ge=0, le=1000)
+    caab_area2: int | None = Field(None, ge=0, le=1000)
+    billed_ow: str | None = Field(None, max_length=20)
+    billed_fatt: str | None = Field(None, max_length=20)
+    billed_bd: str | None = Field(None, max_length=20)
+    billed_p7p8: str | None = Field(None, max_length=20)
+
+
+class RecRowIn(BaseModel):
+    system: RecSystemIn | None = None
+    manual: RecManualIn | None = None
+    reset_system: bool = False
+    remarks: str | None = Field(None, max_length=500)
+    verify: bool | None = None
+
+
+@router.get("/{month}/caab-reconciliation")
+def get_caab_rec(station_id: uuid.UUID, month: str, db: Db, user: User = require("flight_log.view")):
+    station = _station(db, user, station_id)
+    return caab_reconcile.build(db, station, _month(month))
+
+
+@router.put("/{month}/caab-reconciliation/{day}")
+def set_caab_rec(station_id: uuid.UUID, month: str, day: date, body: RecRowIn, db: Db, user: User = require("caab_rec.edit")):
+    """One date: the system's figures changed for the reconciliation (or back to the flight log's), its remarks, and
+    its verification. A date that is not Matched is verified only with a remark."""
+    station = _station(db, user, station_id)
+    m = _month(month)
+    data = body.model_dump()
+    if data["system"] is not None:
+        data["system"] = {k: v for k, v in data["system"].items() if v is not None}
+    try:
+        changes = caab_reconcile.update(db, user, station, m, day, data)
+    except caab_reconcile.RecError as e:
+        db.rollback()
+        raise HTTPException(422, str(e)) from None
+    if changes:
+        rec = db.execute(select(CaabRecRow).where(CaabRecRow.station_id == station.id, CaabRecRow.day == day)).scalar_one()
+        audit(db, user, "caab_rec.changed", "caab_rec_row", rec.id, station_id=station.id, month=m.isoformat(),
+              date=day.isoformat(), changes=changes)
+    db.commit()
+    return caab_reconcile.build(db, station, m)
+
+
+@router.post("/{month}/caab-reconciliation/verify-matched")
+def verify_matched(station_id: uuid.UUID, month: str, db: Db, user: User = require("caab_rec.edit")):
+    station = _station(db, user, station_id)
+    m = _month(month)
+    n = caab_reconcile.verify_matched(db, user, station, m)
+    if n:
+        audit(db, user, "caab_rec.verified", "station", station.id, station_id=station.id, month=m.isoformat(), dates=n)
+    db.commit()
+    return caab_reconcile.build(db, station, m)
+
+
+@router.get("/{month}/caab-reconciliation.xlsx")
+def caab_rec_xlsx(station_id: uuid.UUID, month: str, db: Db, user: User = require("flight_log.view")):
+    station = _station(db, user, station_id)
+    m = _month(month)
+    data = caab_reconcile.xlsx(caab_reconcile.build(db, station, m))
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{station.code}_CAAB_passenger_reconciliation_{m:%Y-%m}.xlsx"'})

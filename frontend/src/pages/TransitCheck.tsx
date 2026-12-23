@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, ApiError, money, saveBlob } from "../api";
 import { can, Dialog, ErrorState, Field, Loading, useMe, useToast } from "../ui";
+import CaabReconciliation from "./CaabReconciliation";
+import CaabPapers, { type DocView } from "./CaabPapers";
 
 /* Dhaka tax verification. H9's monthly transit report and POB report, and CAAB's monthly tax invoice, imported here.
    Each DAC-KTM departure is checked against the reports (POB, connecting, point-to-point/SAARC), the expected CAAB tax is
@@ -38,32 +40,38 @@ type CheckData = {
   imports: Partial<Record<"TRANSIT" | "POB", ImportInfo>>; flights: FlightCheck[]; issues: Issue[];
   errors: number; checks: number; open_errors: number; open_checks: number; by_status: Record<Status, number>;
   reconciliation: Reconciliation;
+  documents: DocView[];
 };
 type HistoryRow = { at: string; by: string; action: string; detail: Record<string, string | number | boolean | null> };
 
 const STATUS_LABEL: Record<Status, string> = { OPEN: "Open", INVESTIGATING: "Investigating", RESOLVED: "Resolved", ACCEPTED: "Accepted", DELETED: "Deleted" };
-const STATUS_TONE: Record<Status, string> = { OPEN: "status-bad", INVESTIGATING: "status-warn", RESOLVED: "status-good", ACCEPTED: "status-info", DELETED: "" };
 const prevMonth = () => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); return d.toISOString().slice(0, 7); };
 const monthName = (m: string) => new Date(m.slice(0, 7) + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
 const dayName = (d: string) => new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "2-digit", month: "short", timeZone: "UTC" });
 const stamp = (iso: string) => new Date(iso).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
 const signedInt = (n: number | null | undefined) => n === null || n === undefined ? "–" : n > 0 ? `+${n}` : String(n);
 const signedMoney = (v: string | null | undefined) => v === null || v === undefined ? "–" : Number(v) > 0 ? `+${money(v)}` : money(v);
-type Tab = "issues" | "recon" | "flights" | "trail";
+type Tab = "caab" | "recon" | "trail";
 /** Filter choices that show a tax's SAARC (point-to-point) and non-SAARC (connecting) lines together. */
 const TAX_GROUPS: Record<string, { label: string; codes: string[]; short: Record<string, string> }> = {
   "group:OW": { label: "OW travel tax (SAARC and non-SAARC)", codes: ["CAAB_OW", "CAAB_OW_ASIA"],
     short: { CAAB_OW: "OW SAARC (non-transit)", CAAB_OW_ASIA: "OW non-SAARC (transit)" } },
   "group:FATT": { label: "FATT (SAARC and non-SAARC)", codes: ["CAAB_FATT", "CAAB_FATT_AREA2"],
     short: { CAAB_FATT: "FATT area 3 SAARC (non-transit)", CAAB_FATT_AREA2: "FATT area 2 non-SAARC (transit)" } },
+  "group:P7": { label: "P7 airport development fee (SAARC and non-SAARC)", codes: ["CAAB_P7", "CAAB_P7_NS"],
+    short: { CAAB_P7: "P7 SAARC (non-transit + infants)", CAAB_P7_NS: "P7 non-SAARC (transit)" } },
+  "group:P8": { label: "P8 passenger security fee (SAARC and non-SAARC)", codes: ["CAAB_P8", "CAAB_P8_NS"],
+    short: { CAAB_P8: "P8 SAARC (non-transit + infants)", CAAB_P8_NS: "P8 non-SAARC (transit)" } },
 };
 
 type DayRow = { day: number; flight: string; total: number; transit: number; chd: number; ar1: number; ar2: number; ar3: number; pax: number; check?: string };
 type BillFlight = { date: string; flight: string; pax_saarc: number; pax_outside: number; infant_saarc: number; infant_outside: number;
   transit_saarc: number; transit_outside: number; others_saarc: number; others_outside: number; fee_saarc: number; fee_outside: number; amount: string };
-type InvoiceDoc = ImportInfo & { kind: "P7P8" | "OW" | "FATT" | "OTHER"; invoice_no: string; to_check: number;
-  details: { day_rows?: DayRow[]; flights?: BillFlight[]; rates?: unknown } };
-const DOC_LABEL: Record<string, string> = { P7P8: "P7 / P8 bill (airport development & security fee)", OW: "OW tax (excise duty) sheet",
+type EmbFlight = { date: string; flight: string; pax: number; infant: number; transit: number; others: number; fee: number; amount: string };
+type InvoiceDoc = ImportInfo & { kind: "P7P8" | "EMB" | "OW" | "FATT" | "OTHER"; invoice_no: string; to_check: number;
+  details: { day_rows?: DayRow[]; flights?: (BillFlight | EmbFlight)[]; rates?: unknown } };
+const DOC_LABEL: Record<string, string> = { P7P8: "P7 / P8 bill (airport development & security fee)",
+  EMB: "BD embarkation fee bill (with E5 VAT)", OW: "OW tax (excise duty) sheet",
   FATT: "FATT / UT tax (foreign air travel tax) sheet", OTHER: "CAAB invoice (template layout)" };
 
 export default function TransitCheck() {
@@ -73,7 +81,9 @@ export default function TransitCheck() {
   const [params, setParams] = useSearchParams();
   const stationId = params.get("station") ?? "";
   const month = /^\d{4}-\d{2}$/.test(params.get("month") ?? "") ? params.get("month")! : prevMonth();
-  const tab = (["issues", "recon", "flights", "trail"].includes(params.get("tab") ?? "") ? params.get("tab") : "issues") as Tab;
+  // Two reconciliations (passengers; tax with passengers) and the history. Old links to Discrepancies or Passenger reconciliation open the nearest.
+  const asked = ({ issues: "caab", flights: "caab" } as Record<string, string>)[params.get("tab") ?? ""] ?? params.get("tab") ?? "";
+  const tab = (["caab", "recon", "trail"].includes(asked) ? asked : "caab") as Tab;
   const key = ["transit-check", stationId, month];
   const base = `/stations/${stationId}/transit-check/${month}`;
   const q = useQuery({ queryKey: key, enabled: !!stationId, queryFn: () => api.get<CheckData>(base) });
@@ -81,7 +91,7 @@ export default function TransitCheck() {
   const canImport = can(me, "transit.import");
   const [busy, setBusy] = useState<"" | "transit" | "pob" | "h9" | "invoice">("");
   const [error, setError] = useState("");
-  const [show, setShow] = useState<"open" | "all" | "deleted">("open");
+  const show = "open" as "open" | "all" | "deleted";
   const [clearingList, setClearingList] = useState(false);
   const [tax, setTax] = useState("");
   const [listNote, setListNote] = useState("");
@@ -96,13 +106,15 @@ export default function TransitCheck() {
     qc.invalidateQueries({ queryKey: [...key, "trail"] });
   };
   /** A report for another month than the one chosen: the page offers to import it there. */
-  const [elsewhere, setElsewhere] = useState<{ kind: "transit" | "pob" | "h9" | "invoice"; file: File; month: string } | null>(null);
+  const [elsewhere, setElsewhere] = useState<{ kind: "transit" | "pob" | "h9" | "invoice"; file: File; month: string; expect?: string } | null>(null);
   const [checking, setChecking] = useState<InvoiceDoc | null>(null);
-  const upload = async (kind: "transit" | "pob" | "h9" | "invoice", file?: File, into?: string) => {
+  const [slotBusy, setSlotBusy] = useState("");
+  const upload = async (kind: "transit" | "pob" | "h9" | "invoice", file?: File, into?: string, expect?: string) => {
     if (!file) return;
     setBusy(kind); setError(""); setElsewhere(null);
     const form = new FormData();
     form.append("file", file);
+    if (expect) form.append("expect", expect);
     const m = into ?? month;
     const at = `/stations/${stationId}/transit-check/${m}`;
     try {
@@ -116,11 +128,12 @@ export default function TransitCheck() {
       const err = e as ApiError;
       setError(`${file.name}: ${err.message}`);
       const found = err.data?.detail?.month as string | undefined;
-      if (found && found !== m) setElsewhere({ kind, file, month: found });
+      if (found && found !== m) setElsewhere({ kind, file, month: found, expect });
     } finally {
       setBusy("");
       const el = inputs[kind].current;
       if (el) el.value = "";
+      setSlotBusy("");
     }
   };
   const removeInvoice = async (kind: string) => {
@@ -167,18 +180,18 @@ export default function TransitCheck() {
     } catch (e) { setError((e as ApiError).message); }
     finally { setBusy(""); setClearingList(false); setListNote(""); }
   };
-  const diff = (a: number | null | undefined, b: number | null | undefined) => a != null && b != null && a !== b;
 
   return (
     <>
       <div className="page-head">
         <div>
-          <h1>Transit and tax check{d ? ` · ${d.station.code}` : ""}</h1>
+          <h1>Invoice reconciliation{d ? ` · ${d.station.code}` : ""}</h1>
           <p className="muted" style={{ margin: 0 }}>
             {d?.sector ?? ""} departures against H9's transit and POB reports, and CAAB's tax invoice against the tax the flights should pay.
           </p>
         </div>
         <div className="toolbar">
+          {stationId && <InvoiceSwitch stationId={stationId} month={month} />}
           <label className="sr-only" htmlFor="tc-month">Month</label>
           <input id="tc-month" type="month" className="fx-date" value={month} onChange={(e) => e.target.value && go({ month: e.target.value })} />
           {canImport && d && (Object.keys(d.imports).length > 0 || d.reconciliation.invoice) && (
@@ -190,7 +203,7 @@ export default function TransitCheck() {
       </div>
       {error && <div className="notice notice-bad" role="alert">{error}
         {elsewhere && <> <button className="btn btn-primary" style={{ marginLeft: 10 }} disabled={busy !== ""}
-          onClick={() => upload(elsewhere.kind, elsewhere.file, elsewhere.month)}>Import into {monthName(elsewhere.month)}</button></>}</div>}
+          onClick={() => upload(elsewhere.kind, elsewhere.file, elsewhere.month, elsewhere.expect)}>Import into {monthName(elsewhere.month)}</button></>}</div>}
       {!d || !rec ? <Loading label="Checking" /> : <>
         <div className="tc-imports">
           <section className="panel tc-import" aria-label="H9 DAC detail">
@@ -216,34 +229,30 @@ export default function TransitCheck() {
               </>;
             })()}
           </section>
-          <section className="panel tc-import" aria-label="CAAB tax invoice">
-            <h2 className="panel-title">CAAB tax invoice</h2>
-            <p className="muted" style={{ marginTop: 0 }}>Import each CAAB document of the month: the P7/P8 bill, the OW sheet and the FATT (UT) sheet,
-              as PDF (scans are read) or Excel. Each is read and reconciled with the H9 detail.</p>
-            {rec.invoices.length === 0 && <p className="muted">No CAAB document imported for {monthName(month)} yet.</p>}
-            {rec.invoices.map((doc) => (
-              <div key={doc.kind} className="tc-doc" data-testid={`tc-doc-${doc.kind}`}>
-                <p style={{ margin: "0 0 4px" }}><strong>{DOC_LABEL[doc.kind]}</strong>{doc.invoice_no ? ` ${doc.invoice_no}` : ""}</p>
+        </div>
+        <CaabPapers month={month} monthName={monthName(month)} docs={rec.invoices} views={d.documents} canImport={canImport}
+          busy={busy !== ""} slotBusy={slotBusy}
+          onImport={(kind, file) => { setSlotBusy(kind); upload("invoice", file, undefined, kind); }}
+          onRemove={removeInvoice} onCheck={(doc) => setChecking(doc as InvoiceDoc)}
+          other={<>
+            {rec.invoices.filter((x) => x.kind === "OTHER").map((doc) => (
+              <div key={doc.kind} className="tc-doc" data-testid="tc-doc-OTHER">
+                <p style={{ margin: "0 0 4px" }}><strong>{DOC_LABEL.OTHER}</strong>{doc.invoice_no ? ` ${doc.invoice_no}` : ""}</p>
                 <p className="muted" style={{ margin: 0 }}>{doc.file_name}: {doc.rows} line(s), imported {stamp(doc.uploaded_at)}</p>
-                {doc.to_check > 0 && <p className="tc-bad" style={{ margin: "4px 0 0" }}>{doc.to_check} line(s) could not be read with certainty: check them.</p>}
                 {doc.warnings.length ? <ul className="tc-warn">{doc.warnings.map((w) => <li key={w}>{w}</li>)}</ul> : null}
-                <div className="actions" style={{ justifyContent: "flex-start", marginTop: 6 }}>
-                  {doc.kind !== "OTHER" && <button className="btn" onClick={() => setChecking(doc)}>{canImport ? "Check lines" : "Lines read"}</button>}
-                  {canImport && <button className="btn btn-danger" disabled={busy !== ""} onClick={() => removeInvoice(doc.kind)}>Remove</button>}
-                </div>
-              </div>
-            ))}
-            <div className="actions" style={{ justifyContent: "flex-start", marginTop: 8 }}>
+                {canImport && <div className="actions" style={{ justifyContent: "flex-start", marginTop: 6 }}>
+                  <button className="btn btn-danger" disabled={busy !== ""} onClick={() => removeInvoice(doc.kind)}>Remove</button></div>}
+              </div>))}
+            <div className="actions" style={{ justifyContent: "flex-start", marginTop: 4 }}>
               {canImport && <>
                 <input ref={inputs.invoice} type="file" accept=".xlsx,.pdf" hidden onChange={(e) => upload("invoice", e.target.files?.[0])} />
-                <button className="btn btn-primary" disabled={busy !== ""} onClick={() => inputs.invoice.current?.click()}>
-                  {busy === "invoice" ? "Reading…" : "Import a document"}</button>
+                <button className="btn" disabled={busy !== ""} onClick={() => inputs.invoice.current?.click()}>
+                  {busy === "invoice" && !slotBusy ? "Reading…" : "Import any CAAB document"}</button>
               </>}
               <button className="btn-link" onClick={() => saveBlob(`${base}/invoice-template`, `${d.station.code}_CAAB_invoice_template_${month}.xlsx`)}>
-                Download template</button>
+                Download template (other invoices in Excel)</button>
             </div>
-          </section>
-        </div>
+          </>} />
         {checking && <CheckLines doc={checking} canEdit={canImport} base={base} onClose={() => setChecking(null)}
           onSaved={(data) => { took(data); setChecking(null); toast("The corrected lines were saved and reconciled again."); }} />}
 
@@ -257,57 +266,19 @@ export default function TransitCheck() {
         </div>
 
         <div className="tabs" role="tablist" aria-label="Check sections">
-          {([["issues", "Discrepancies", d.open_errors + d.open_checks], ["recon", "Tax reconciliation", null],
-             ["flights", "Passenger reconciliation", d.flights.length], ["trail", "Audit trail", null]] as [Tab, string, number | null][]).map(([t, label, n]) => (
-            <button key={t} role="tab" aria-selected={tab === t} onClick={() => go({ tab: t })}>
-              {label}{n !== null && <> <span className="count">{n}</span></>}</button>))}
+          {([["caab", "CAAB reconciliation"], ["recon", "Tax reconciliation"]] as [Tab, string][]).map(([t, label]) => (
+            <button key={t} role="tab" aria-selected={tab === t} onClick={() => go({ tab: t })}>{label}</button>))}
+          <button className="btn-link" style={{ marginLeft: "auto" }} aria-pressed={tab === "trail"}
+            onClick={() => go({ tab: tab === "trail" ? "caab" : "trail" })}>{tab === "trail" ? "Close history" : "History"}</button>
         </div>
 
-        {tab === "issues" && (
-          <section className="panel" aria-labelledby="tc-issues">
-            <div className="panel-title" style={{ display: "flex", alignItems: "center", gap: 12, justifyContent: "space-between" }}>
-              <h2 id="tc-issues" className="panel-title" style={{ margin: 0 }}>Discrepancies</h2>
-              <div className="tabs segment-tabs" role="group" aria-label="Show" style={{ background: "none", padding: 0, border: 0 }}>
-                <button aria-pressed={show === "open"} onClick={() => setShow("open")}>Open and investigating</button>
-                <button aria-pressed={show === "all"} onClick={() => setShow("all")}>All</button>
-                <button aria-pressed={show === "deleted"} onClick={() => setShow("deleted")}>Deleted{d.by_status.DELETED ? ` (${d.by_status.DELETED})` : ""}</button>
-                {canImport && show !== "deleted" && shown.length > 0 && (
-                  <button className="btn btn-danger" style={{ marginLeft: 8 }} disabled={busy !== ""} onClick={() => setClearingList(true)}>Clear all</button>)}
-              </div>
-            </div>
-            {shown.length === 0 ? <p className="muted" style={{ margin: "0 16px 16px" }}>
-              {show === "deleted" ? "No discrepancy is deleted." : d.issues.length ? "Every discrepancy is resolved, accepted or deleted." : "Nothing to list."}</p> : (
-              <div style={{ overflowX: "auto" }}>
-                <table className="grid" aria-label="Discrepancies">
-                  <thead><tr><th>Date</th><th>Flight</th><th>Found in</th><th>Discrepancy</th><th className="num">Expected</th>
-                    <th className="num">Entered / billed</th><th className="num">Variance</th><th>Status</th><th /></tr></thead>
-                  <tbody>{shown.map((i) => (
-                    <tr key={i.key} data-testid="tc-issue">
-                      <td>{i.source === "invoice" && !i.flight ? monthName(i.date) : dayName(i.date)}</td><td>{i.flight || "–"}</td>
-                      <td>{i.source === "invoice" ? "Invoice" : i.level === "check" ? "Tax line" : "H9 reports"}</td>
-                      <td className="wrap">{i.message}{i.note && <div className="muted" style={{ fontSize: 13 }}>Note: {i.note}</div>}</td>
-                      <td className="num">{i.expected ?? "–"}</td><td className="num">{i.entered ?? "–"}</td>
-                      <td className={`num ${i.variance ? "tc-bad" : ""}`}>{signedInt(i.variance)}
-                        {i.amount_variance && Number(i.amount_variance) !== 0 && <div style={{ fontSize: 12 }}>{i.currency} {signedMoney(i.amount_variance)}</div>}</td>
-                      <td>{canImport
-                        ? <button className={`status ${STATUS_TONE[i.status]}`} style={{ cursor: "pointer" }} onClick={() => setReviewing(i)}
-                                  aria-label={`Status ${STATUS_LABEL[i.status]}: change`}><span className="status-mark" aria-hidden="true" />{STATUS_LABEL[i.status]}</button>
-                        : <span className={`status ${STATUS_TONE[i.status]}`}><span className="status-mark" aria-hidden="true" />{STATUS_LABEL[i.status]}</span>}</td>
-                      <td style={{ whiteSpace: "nowrap" }}>{i.flight_log_id || i.flight ? <Link to={`/station/flight-log?station=${stationId}&date=${i.date}`}>Open</Link> : null}
-                        {canImport && (i.status === "DELETED"
-                          ? <button className="btn-link" style={{ marginLeft: 10 }} disabled={busy !== ""} onClick={() => setStatus([i.key], "OPEN")}>Put back</button>
-                          : <button className="btn-link" style={{ marginLeft: 10, color: "var(--bad)" }} disabled={busy !== ""}
-                                    aria-label={`Delete: ${i.message}`} onClick={() => setStatus([i.key], "DELETED")}>Delete</button>)}</td>
-                    </tr>))}</tbody>
-                </table>
-              </div>
-            )}
-          </section>
-        )}
+        {tab === "caab" && <CaabReconciliation stationId={stationId} month={month} version={q.dataUpdatedAt} />}
+
+        {tab === "recon" && <CaabReconciliation mode="tax" stationId={stationId} month={month} version={q.dataUpdatedAt} />}
 
         {tab === "recon" && (
           <section className="panel" aria-labelledby="tc-recon">
-            <h2 id="tc-recon" className="panel-title">CAAB tax, {monthName(month)}: expected against invoiced</h2>
+            <h2 id="tc-recon" className="panel-title">CAAB tax by tax line, {monthName(month)}: expected against invoiced</h2>
             <p className="muted" style={{ margin: "0 16px 10px" }}>
               Expected from {rec.sources.departures} {d.sector} departure(s): POB from H9's POB report on {rec.sources.pob_from_report},
               connecting passengers from the transit report on {rec.sources.transit_from_report} (otherwise as the station entered them),
@@ -424,64 +395,9 @@ export default function TransitCheck() {
           </section>
         )}
 
-        {tab === "flights" && (
-          <section className="panel" aria-labelledby="tc-flights">
-            <h2 id="tc-flights" className="panel-title">Passenger reconciliation, {d.sector} departures of {monthName(month)}</h2>
-            <p className="muted" style={{ margin: "0 16px 10px" }}>
-              Each flight as entered in the flight log, against H9's POB report and transit report. Non-transit pax = total POB of the flight
-              less its transit pax; they pay OW and FATT at the SAARC rate, the transit pax at the Middle East rate. Infants are not in the POB.
-            </p>
-            {d.flights.length === 0 ? <p className="muted" style={{ margin: "0 16px 16px" }}>No {d.sector} departures are entered for this month.</p> : (
-              <div style={{ overflowX: "auto" }}>
-                <table className="grid tc-table" aria-label="Passenger reconciliation">
-                  <thead>
-                    <tr><th rowSpan={2}>Date</th><th rowSpan={2}>Flight</th><th colSpan={3} className="num">Total POB</th>
-                      <th colSpan={3} className="num">Transit pax (outside SAARC)</th><th colSpan={3} className="num">Non-transit pax (POB − transit)</th>
-                      <th rowSpan={2}>H9 transit by destination</th><th rowSpan={2} className="num">Infant</th><th rowSpan={2} /></tr>
-                    <tr>{Array.from({ length: 3 }).flatMap((_x, n) => [
-                      <th key={`e${n}`} className="num tc-sub">entered</th>, <th key={`h${n}`} className="num tc-sub">H9</th>,
-                      <th key={`d${n}`} className="num tc-sub">difference</th>])}</tr>
-                  </thead>
-                  <tbody>{d.flights.map((f) => {
-                    const trio = (a: number | null, b: number | null, label: string) => {
-                      const bad = diff(a, b);
-                      return <><td className={`num ${bad ? "tc-bad" : ""}`} aria-label={`${label} entered`}>{a ?? "–"}</td>
-                        <td className={`num tc-rep ${bad ? "tc-bad" : ""}`} aria-label={`${label} H9`}>{b ?? "–"}</td>
-                        <td className={`num ${bad ? "tc-bad" : ""}`} aria-label={`${label} difference`}>{a != null && b != null ? signedInt(a - b) : "–"}</td></>;
-                    };
-                    const h9Transit = f.report.transit ?? (d.imports.TRANSIT ? 0 : null);
-                    const h9Non = f.report.pob != null && h9Transit != null ? f.report.pob - h9Transit : null;
-                    const bySector = Object.entries(f.report.sectors ?? {}).filter(([, n]) => n).map(([s, n]) => `${s} ${n}`).join(", ");
-                    return (
-                      <tr key={f.flight_log_id} data-testid="recon-flight">
-                        <td>{dayName(f.date)}</td><td>{f.flight}</td>
-                        {trio(f.entered.pob, f.report.pob, "Total POB")}
-                        {trio(f.entered.transit, h9Transit, "Transit pax")}
-                        {trio(f.entered.p2p, h9Non, "Non-transit pax")}
-                        <td className="muted">{bySector || (d.imports.TRANSIT ? "none" : "–")}</td>
-                        <td className="num">{f.entered.infant ?? 0}</td>
-                        <td>{f.errors ? <span className="status status-bad"><span className="status-mark" aria-hidden="true" />{f.errors}</span>
-                          : both ? <span className="status status-good"><span className="status-mark" aria-hidden="true" />Matches</span> : null}</td>
-                      </tr>);
-                  })}</tbody>
-                  <tfoot>{(() => {
-                    const sum = (pick: (f: FlightCheck) => number | null) => d.flights.reduce((t, f) => t + (pick(f) ?? 0), 0);
-                    const eP = sum((f) => f.entered.pob), hP = sum((f) => f.report.pob), eT = sum((f) => f.entered.transit), hT = sum((f) => f.report.transit);
-                    return <tr><th colSpan={2}>Flights entered, total</th>
-                      <th className="num">{eP}</th><th className="num">{hP}</th><th className="num">{signedInt(eP - hP)}</th>
-                      <th className="num">{eT}</th><th className="num">{hT}</th><th className="num">{signedInt(eT - hT)}</th>
-                      <th className="num">{eP - eT}</th><th className="num">{hP - hT}</th><th className="num">{signedInt(eP - eT - (hP - hT))}</th>
-                      <th colSpan={3} /></tr>;
-                  })()}</tfoot>
-                </table>
-              </div>
-            )}
-          </section>
-        )}
-
         {tab === "trail" && (
           <section className="panel" aria-labelledby="tc-trail">
-            <h2 id="tc-trail" className="panel-title">Audit trail, {monthName(month)}</h2>
+            <h2 id="tc-trail" className="panel-title">History, {monthName(month)}</h2>
             {trail.isLoading ? <Loading label="Loading" /> : trail.isError ? <ErrorState error={trail.error} /> : !trail.data?.length
               ? <p className="muted" style={{ margin: "0 16px 16px" }}>Nothing imported or changed for this month yet.</p>
               : <HistoryTable rows={trail.data} />}
@@ -528,6 +444,17 @@ function describe(h: HistoryRow): string {
   if (h.action === "transit.cleared")
     return `${x.kind === "all" ? "Month cleared" : x.kind === "pob" ? "POB report removed" : "H9 transit report removed"}: ${
       (x.removed as unknown as string[] | null)?.join(", ") || "nothing imported"}${x.statuses_cleared ? `; ${x.statuses_cleared} status(es) cleared` : ""}`;
+  if (h.action === "caab_rec.verified") return `CAAB reconciliation: ${x.dates} matched date(s) verified`;
+  if (h.action === "caab_rec.changed") {
+    const c = (x.changes ?? {}) as unknown as Record<string, { from: unknown; to: unknown; flight_log?: unknown } | string>;
+    const name: Record<string, string> = { pob: "System POB", non_saarc: "System Non-SAARC", saarc: "System SAARC" };
+    const parts = Object.entries(c).map(([k, v]) =>
+      k === "remarks" && typeof v === "object" ? `remarks: "${v.to}"`
+      : k === "verified" ? (v === "removed" ? "verification removed" : `verified (${v})`)
+      : k === "system" ? String(v)
+      : typeof v === "object" ? `${name[k] ?? k} ${v.from} → ${v.to} (flight log ${v.flight_log})` : `${k}: ${v}`);
+    return `CAAB reconciliation ${x.date}: ${parts.join("; ")}`;
+  }
   if (h.action === "transit.imported") return `${x.kind === "POB" ? "POB report" : "H9 transit report"} imported from ${x.file} (${x.rows} rows)`;
   return h.action;
 }
@@ -586,11 +513,14 @@ function ReviewDialog({ issue, base, onClose, onSaved }: { issue: Issue; base: s
 /** The lines read from a CAAB document, to compare with the paper and correct. */
 function CheckLines({ doc, canEdit, base, onClose, onSaved }: { doc: InvoiceDoc; canEdit: boolean; base: string;
   onClose: () => void; onSaved: (d: CheckData) => void }) {
-  const [rows, setRows] = useState<(DayRow | BillFlight)[]>(() => structuredClone(doc.kind === "P7P8" ? doc.details.flights ?? [] : doc.details.day_rows ?? []));
+  const [rows, setRows] = useState<(DayRow | BillFlight | EmbFlight)[]>(() => structuredClone(doc.kind === "P7P8" || doc.kind === "EMB" ? doc.details.flights ?? [] : doc.details.day_rows ?? []));
   const [note, setNote] = useState("");
   const [err, setErr] = useState("");
   const [saving, setSaving] = useState(false);
-  const cols: [string, string][] = doc.kind === "P7P8"
+  const cols: [string, string][] = doc.kind === "EMB"
+    ? [["date", "Date"], ["flight", "Flight"], ["pax", "Total pax"], ["infant", "Infant"], ["transit", "Transit"], ["others", "Others"],
+       ["fee", "Fee-paying pax"], ["amount", "Amount BDT"]]
+    : doc.kind === "P7P8"
     ? [["date", "Date"], ["flight", "Flight"], ["pax_saarc", "Pax SAARC"], ["pax_outside", "Pax outside"], ["infant_saarc", "Infant SAARC"],
        ["infant_outside", "Infant outside"], ["transit_saarc", "Transit SAARC"], ["transit_outside", "Transit outside"],
        ["fee_saarc", "Fee-paying SAARC"], ["fee_outside", "Fee-paying outside"], ["amount", "Amount USD"]]
@@ -600,7 +530,7 @@ function CheckLines({ doc, canEdit, base, onClose, onSaved }: { doc: InvoiceDoc;
   const save = async () => {
     setSaving(true); setErr("");
     try {
-      const details = doc.kind === "P7P8" ? { ...doc.details, flights: rows } : { ...doc.details, day_rows: rows };
+      const details = doc.kind === "P7P8" || doc.kind === "EMB" ? { ...doc.details, flights: rows } : { ...doc.details, day_rows: rows };
       onSaved(await api.put<CheckData>(`${base}/invoice/${doc.kind}`, { details, note }));
     } catch (e) { setErr((e as ApiError).message); } finally { setSaving(false); }
   };
@@ -632,4 +562,23 @@ function CheckLines({ doc, canEdit, base, onClose, onSaved }: { doc: InvoiceDoc;
         </div>
     </Dialog>
   );
+}
+
+
+
+
+/** Switch between this station's invoices (the handling agent's, in Invoice reconciliation) and the CAAB reconciliation. */
+function InvoiceSwitch({ stationId, month }: { stationId: string; month: string }) {
+  const nav = useNavigate();
+  const kinds = useQuery({ queryKey: ["summary-kinds", stationId], queryFn: () => api.get<{ kind: string; label: string; agent: string | null }[]>(`/stations/${stationId}/summary/kinds`),
+    retry: false });
+  if (!kinds.data) return null;
+  const [y, m] = month.split("-").map(Number);
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return (
+    <select aria-label="Invoice" className="btn" style={{ minHeight: 0 }} value="CAAB"
+      onChange={(e) => e.target.value !== "CAAB" && nav(`/station/summary?station=${stationId}&kind=${e.target.value}&from=${month}-01&to=${month}-${String(last).padStart(2, "0")}`)}>
+      {kinds.data.map((k) => <option key={k.kind} value={k.kind}>{k.label}{k.agent ? ` (${k.agent})` : ""}</option>)}
+      <option value="CAAB">CAAB reconciliation (passenger taxes)</option>
+    </select>);
 }

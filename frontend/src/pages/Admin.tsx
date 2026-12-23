@@ -102,7 +102,8 @@ type StationRow = { id: string; code: string; name: string; timezone: string; ac
 type AircraftRow = { id: string; registration: string; aircraft_type: string; active: boolean; mtow_kg: number | null };
 type VendorRow = { id: string; code: string; name: string; active: boolean };
 type ContractRow = { id: string; reference: string; vendor: string; station: string; currency: string; valid_from: string; valid_to: string | null; active: boolean;
-                     payment_terms_days: number | null; escalation_min_pct: string | null; notes: string };
+                     payment_terms_days: number | null; escalation_min_pct: string | null; notes: string;
+                     guarantee_until?: string | null; guarantee_note?: string };
 type ServiceRow = { id: string; code: string; name: string; unit: string; sgha_section: string; category: string; common: boolean; aircraft_types: string | null };
 type RateRow = { id: string; contract: string; vendor: string; station: string; currency: string; service_code: string; unit_rate: string; effective_from: string;
                  effective_to: string | null; status: string; source_note: string; created_by: string | null; approved_by: string | null; approved_at: string | null;
@@ -265,6 +266,7 @@ function Contracts() {
   const toast = useToast();
   const qc = useQueryClient();
   const [escalating, setEscalating] = useState<ContractRow | null>(null);
+  const [guarantee, setGuarantee] = useState<ContractRow | null>(null);
   const [shown, setShown] = useState<ContractRow | null>(null);
   const approveDrafts = async (c: ContractRow) => {
     if (!window.confirm(`Approve every draft rate of ${c.reference} that another administrator entered? Check them against the signed agreement first.`)) return;
@@ -289,15 +291,26 @@ function Contracts() {
                       escalation_min_pct: v.escalation_min_pct || null, notes: v.notes ?? "" })}
     actions={(r, reload) => <>
       <button className="btn" onClick={() => approveDrafts(r)}>Approve drafts</button>{" "}
-      <button className="btn" onClick={() => setEscalating(r)}>Escalate rates</button>
+      <button className="btn" onClick={() => setEscalating(r)}>Escalate rates</button>{" "}
+      <button className="btn" onClick={() => setGuarantee(r)}>Bank guarantee</button>
       <Toggle path="/admin/contracts" row={r} reload={reload} />
     </>} />
   {shown && <Dialog title={`${shown.reference}, ${shown.vendor}, ${shown.station}`} onClose={() => setShown(null)}>
     <dl className="dl"><dt>Currency</dt><dd>{shown.currency}</dd><dt>Validity</dt><dd>{shown.valid_from} to {shown.valid_to ?? "open-ended"}</dd>
       <dt>Payment terms</dt><dd>{shown.payment_terms_days !== null ? `${shown.payment_terms_days} days from invoice date` : "Not set"}</dd>
-      <dt>Yearly increase</dt><dd>{shown.escalation_min_pct !== null ? `At least ${Number(shown.escalation_min_pct)}%` : "None agreed"}</dd></dl>
+      <dt>Yearly increase</dt><dd>{shown.escalation_min_pct !== null ? `At least ${Number(shown.escalation_min_pct)}%` : "None agreed"}</dd>
+      <dt>Bank guarantee</dt><dd>{shown.guarantee_until ? `Valid until ${shown.guarantee_until}${shown.guarantee_note ? `, ${shown.guarantee_note}` : ""}` : "Not recorded"}</dd></dl>
     <p style={{ marginTop: 8 }}>{shown.notes || "No notes."}</p>
   </Dialog>}
+  {guarantee && <FormDialog title={`Bank guarantee held under ${guarantee.reference}`} submitLabel="Save" onClose={() => setGuarantee(null)}
+    initial={{ guarantee_until: guarantee.guarantee_until ?? "", guarantee_note: guarantee.guarantee_note ?? "" }}
+    fields={[{ name: "guarantee_until", label: "Valid until", type: "date", hint: "The dashboard warns 60 days before it ends. Leave empty if there is none." },
+             { name: "guarantee_note", label: "Note (optional)", hint: "For example the amount and the bank. No account numbers." }]}
+    onSubmit={async (v) => {
+      await api.patch(`/admin/contracts/${guarantee.id}`, { guarantee_until: v.guarantee_until || null, guarantee_note: v.guarantee_note ?? "" });
+      qc.invalidateQueries({ queryKey: ["admin"] });
+      toast("Bank guarantee saved.");
+    }} />}
   {escalating && <FormDialog title={`Escalate rates of ${escalating.reference}`} submitLabel="Create draft rates" onClose={() => setEscalating(null)}
     fields={[{ name: "effective_from", label: "New rates effective from", type: "date", required: true },
              { name: "percent", label: "Increase, %", required: true, hint: escalating.escalation_min_pct !== null ? `The agreement's minimum is ${Number(escalating.escalation_min_pct)}%. Use the vendor's notified figure.` : "Use the vendor's notified figure." },

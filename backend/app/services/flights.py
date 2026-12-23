@@ -351,6 +351,12 @@ def validate_row(raw: dict[str, Any], station: Station, service_types: dict[str,
         clean["pax_transit"] = sum(sectors.values())
         if clean.get("pax_pob") is not None and clean["pax_transit"] > clean["pax_pob"]:
             err("transit_sectors", f"Transit passengers ({clean['pax_transit']}) are more than the total POB ({clean['pax_pob']})")
+    # Kathmandu / Phnom Penh: Total POB is Nepali + Foreigner + Transit (DT) + Infant when it is left blank.
+    if station.code in ("KTM", "PHH") and clean.get("pax_pob") is None \
+            and any(clean.get(f) is not None for f in ("pax_nepali", "pax_foreign", "pax_transit")):
+        total = sum(clean.get(f) or 0 for f in ("pax_nepali", "pax_foreign", "pax_transit", "pax_infant"))
+        if total <= 999:
+            clean["pax_pob"] = total
     # Dhaka: infants are not head-counted, so Total POB is without them and only outside SAARC must fit in it.
     if station.code in ("DAC",) and clean.get("pax_pob") is not None and (clean.get("pax_transit") or 0) > clean["pax_pob"]:
         err("pax_transit", f"Outside SAARC ({clean.get('pax_transit') or 0}) is more than the total POB ({clean['pax_pob']})")

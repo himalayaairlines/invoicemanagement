@@ -22,7 +22,7 @@ import itertools
 import re
 import subprocess
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
@@ -30,7 +30,7 @@ FULL_MONTHS = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "
 # The sheets' areas: Ar-1 outside SAARC, Ar-2 SAARC, Ar-3 the rest of the world.
 AREA_CODES = {"OW": ("CAAB_OW_ASIA", "CAAB_OW", "CAAB_OW_WORLD"), "FATT": ("CAAB_FATT_AREA2", "CAAB_FATT", "CAAB_FATT_AREA1")}
 AREA_NAMES = ("Ar-1, outside SAARC", "Ar-2, SAARC", "Ar-3")
-KIND_LABEL = {"P7P8": "Airport development & security fee bill (P7/P8)", "OW": "OW tax (excise duty) sheet",
+KIND_LABEL = {"P7P8": "Airport development & security fee bill (P7/P8)", "EMB": "Embarkation fee bill (BD)", "OW": "OW tax (excise duty) sheet",
               "FATT": "FATT (foreign air travel tax) sheet", "OTHER": "CAAB invoice"}
 
 
@@ -71,6 +71,8 @@ def read(data: bytes, filename: str = "") -> dict | None:
     text = pdf_text(data)
     if "AIRPORT DEVELOPMENT FEE" in text.upper() and "SECURITY FEE" in text.upper():
         return read_p7p8(text)
+    if "BILL FOR EMBARKATION" in text.upper():
+        return read_emb(text)
     chars = len(re.sub(r"\W", "", text))
     if chars < 300:                                  # (almost) no text layer: a scan
         try:
@@ -79,7 +81,6 @@ def read(data: bytes, filename: str = "") -> dict | None:
             if chars < 20:
                 raise
             return None                              # a short text PDF: the generic reader's
-    return None
     return None
 
 
@@ -108,9 +109,30 @@ def read_p7p8(text: str) -> dict:
                         "fee_saarc": n[8], "fee_outside": n[9], "amount": _money(_num(m.group(4)))})
     if not flights:
         raise ReadError("No flight rows (Flight No, Departure date ...) were found on the bill's flight page.")
-    details = {"rates": {k: {f: _money(v) for f, v in r.items()} for k, r in rates.items()}, "flights": flights}
+    details = {"rates": {k: {f: _money(v) for f, v in r.items()} for k, r in rates.items()}, "flights": flights,
+               "bill": _bill_head(t, sum((r["amount"] + r["vat"] for r in rates.values()), Decimal(0)))}
     return {"kind": "P7P8", "month": date(start.year, start.month, 1), "invoice_no": bill.group(1) if bill else "",
             "details": details, "warnings": warnings + check_p7p8(details)}
+
+
+def _bill_head(t: str, total_due: Decimal) -> dict:
+    """Page 1 of a CAAB bill, as printed: the period, submission and due dates, and the amounts due if paid late
+    (each a percentage more than the total due; checked against the figures printed)."""
+    def d(rx: str) -> str:
+        m = re.search(rx, t)
+        return m.group(1) if m else ""
+    period = re.search(r"From:\s*(\d{1,2}-\w{3}-\d{4})\s+To:\s*(\d{1,2}-\w{3}-\d{4})", t)
+    printed = {_num(x) for x in re.findall(r"\d{1,3}(?:,\d{3})*\.\d{2}", t)}
+    late = []
+    for within, pct in re.findall(r"Total amount due \(If paid within\s*(\d{1,2}-\w{3}-\d{4})\s*\)\s*([\d.]+)%", t):
+        worked = total_due * (1 + Decimal(pct) / 100)
+        # CAAB's own rounding: the figure printed on the bill, where one is within a cent of the percentage worked out.
+        near = [x for x in printed if abs(x - worked) <= Decimal("0.011")]
+        amount = min(near, key=lambda x: abs(x - worked)) if near else worked.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        late.append({"within": within, "pct": pct, "amount": _money(amount), "printed": bool(near)})
+    return {"period_from": period.group(1) if period else "", "period_to": period.group(2) if period else "",
+            "submission_date": d(r"Submission Date:\s*(\d{1,2}-\w{3}-\d{4})"), "due_date": d(r"Due date of Payment:\s*(\d{1,2}-\w{3}-\d{4})"),
+            "late": late}
 
 
 def check_p7p8(details: dict) -> list[str]:
@@ -146,6 +168,62 @@ def lines_p7p8(details: dict) -> list[dict]:
     return rows
 
 
+# ------------------------------------------------------------------------------------------------- embarkation (BD) bill
+
+def read_emb(text: str) -> dict:
+    """CAAB's "Bill for Embarkation": BDT 500 per fee-paying passenger (BD) and 15% VAT (E5); page 2 a row per flight:
+    passengers, infants, transits, others, fee-paying passengers and the amount."""
+    t = text.replace("\xa0", " ")
+    bill = re.search(r"Bill No:\s*(\S+)", t)
+    period = re.search(r"From:\s*(\d{1,2}-\w{3}-\d{4})\s+To:\s*(\d{1,2}-\w{3}-\d{4})", t)
+    if not period:
+        raise ReadError("The bill's period (From ... To ...) was not found.")
+    start = datetime.strptime(period.group(1), "%d-%b-%Y").date()
+    rate = re.search(r"Rate per Passenger\s*([\d,]+(?:\.\d+)?)\s*BDT", t, re.I)
+    if not rate:
+        raise ReadError("The rate per passenger (e.g. 500.00 BDT) was not found on page 1.")
+    flights = []
+    for m in re.finditer(r"^\s*\d+\s+(H9-?\s?\d+)\s+(\d{1,2}-\w{3}-\d{4})\s+((?:\d+\s+){5})([\d,]+\.\d{2})\s*$", t, re.M):
+        n = [int(x) for x in m.group(3).split()]
+        flights.append({"date": datetime.strptime(m.group(2), "%d-%b-%Y").date().isoformat(), "flight": _flight(m.group(1)),
+                        "pax": n[0], "infant": n[1], "transit": n[2], "others": n[3], "fee": n[4], "amount": _money(_num(m.group(4)))})
+    if not flights:
+        raise ReadError("No flight rows (Flight No, Departure date ...) were found on the bill's flight page.")
+    r = _num(rate.group(1))
+    total = sum(Decimal(f["amount"]) for f in flights)
+    # Page 1: the amount and its 15% VAT side by side ("239,000.00 35,850.00").
+    vat = next((_num(b) for a_, b in re.findall(r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})", t) if _num(a_) == total), None)
+    details = {"rate": _money(r), "amount": _money(total), "vat": _money(vat if vat is not None else total * Decimal("0.15")),
+               "vat_read": vat is not None, "flights": flights}
+    details["bill"] = _bill_head(t, total + Decimal(details["vat"]))
+    return {"kind": "EMB", "month": date(start.year, start.month, 1), "invoice_no": bill.group(1) if bill else "",
+            "details": details, "warnings": check_emb(details)}
+
+
+def check_emb(details: dict) -> list[str]:
+    out = []
+    r = Decimal(details["rate"])
+    for f in details["flights"]:
+        if f["fee"] * r != Decimal(f["amount"]):
+            out.append(f"{f['date']} {f['flight']}: {f['fee']} fee-paying passengers x {details['rate']} = {_money(f['fee'] * r)}, "
+                       f"but the bill says {f['amount']}")
+    total = sum(Decimal(f["amount"]) for f in details["flights"])
+    if (total * Decimal("0.15")).quantize(Decimal("0.01")) != Decimal(details["vat"]):
+        out.append(f"VAT: 15% of {_money(total)} is {_money(total * Decimal('0.15'))}, the bill says {details['vat']}")
+    if not details.get("vat_read", True):
+        out.append("The VAT amount was not found on page 1: 15% of the flights' amounts is used")
+    return out
+
+
+def lines_emb(details: dict) -> list[dict]:
+    r = Decimal(details["rate"])
+    rows = [{"code": "CAAB_BD", "text": "BD embarkation fee", "date": f["date"], "flight": f["flight"], "pax": f["fee"],
+             "rate": f"{r.normalize():f}", "amount": _money(f["fee"] * r), "currency": "BDT"} for f in details["flights"]]
+    rows.append({"code": "CAAB_E5_BD", "text": "15% VAT on BD", "pax": sum(f["fee"] for f in details["flights"]), "rate": None,
+                 "amount": _money(Decimal(details["vat"])), "currency": "BDT"})
+    return rows
+
+
 # ------------------------------------------------------------------------------------------------- the scanned sheets
 
 def _tesseract(img, psm: int, digits: bool) -> list[tuple[float, float, str]]:
@@ -158,10 +236,10 @@ def _tesseract(img, psm: int, digits: bool) -> list[tuple[float, float, str]]:
             for r in rows if (r.get("text") or "").strip()]
 
 
-def _lines(mask, axis: int) -> list[int]:
+def _lines(mask, axis: int, share: float = 0.35) -> list[int]:
     import numpy as np
     prof = mask.sum(axis=axis) / 255
-    idx = np.where(prof > prof.max() * 0.35)[0]
+    idx = np.where(prof > prof.max() * share)[0]
     groups: list[list[int]] = []
     for i in idx:
         if groups and i - groups[-1][-1] <= 3:
@@ -182,7 +260,7 @@ def _page(data: bytes):
         img = base.rotate(rot, expand=True)
         small = np.array(img.resize((img.width // 2, img.height // 2)))
         words = " ".join(t for _, _, t in _tesseract(small, 3, False)).upper()
-        s = sum(words.count(w) for w in ("TOTAL", "PAX", "DATE", "FLIGHT", "CALCULATION", "MONTH", "OCT", "H9"))
+        s = sum(words.count(w) for w in ("TOTAL", "PAX", "DATE", "FLIGHT", "CALCULATION", "MONTH", "TAX", "H9"))
         if s > score:
             best, score = img, s
         if s >= 12:
@@ -197,7 +275,10 @@ def read_sheet(data: bytes) -> dict:
     bw = cv2.adaptiveThreshold(a, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 15)
     hm = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (a.shape[1] // 25, 1)))
     vm = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, a.shape[0] // 30)))
-    ys, xs = _lines(hm, 1), _lines(vm, 0)
+    # Lines at the very edge are the scan's border, not the table's.
+    ys = [y for y in _lines(hm, 1) if 30 < y < a.shape[0] - 30]
+    # Column lines can be faint or broken on a skewed scan (Sep 2026 FATT): a lower share still finds them.
+    xs = [x for x in _lines(vm, 0, 0.2) if 30 < x < a.shape[1] - 30]
     if len(ys) < 5 or len(xs) < 8:
         raise ReadError("This scanned image has no table that could be read. Import a clearer scan of CAAB's OW or FATT sheet, or the Excel file.")
     grid = cv2.dilate(cv2.bitwise_or(hm, vm), cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
@@ -218,18 +299,30 @@ def read_sheet(data: bytes) -> dict:
 
     # Column headings: the text above each column.
     header_top = max(0, ys[0] - 330)
-    heads = []
-    for ci in range(len(xs) - 1):
-        crop = clean[header_top:ys[1], xs[ci] + 3:xs[ci + 1] - 3]
-        heads.append(re.sub(r"\s+", " ", " ".join(t for _, _, t in _tesseract(prep(crop), 6, False))).upper())
 
-    def col(pattern: str, last: bool = True) -> int | None:
-        found = [i for i, h in enumerate(heads) if re.search(pattern, h)]
-        return (found[-1] if last else found[0]) if found else None
-    cols = {"date": col(r"\bDATE\b", False), "flight": col(r"FLIGHT", False), "total": col(r"TOTAL\s*NO", False),
-            "transit": col(r"TRNST|TRANSIT", False), "chd": col(r"CHD\s*0"), "ar1": col(r"\bAR\W?1\b"), "ar2": col(r"\bAR\W?2\b"),
-            "ar3": col(r"\bAR\W?3\b"), "pax": col(r"TOTAL\s*PAX")}
-    missing = [k for k in ("date", "total", "ar1", "ar2", "pax") if cols[k] is None]
+    def headings(bottom: int) -> list[str]:
+        out = []
+        for ci in range(len(xs) - 1):
+            crop = clean[header_top:bottom, xs[ci] + 3:xs[ci + 1] - 3]
+            out.append(re.sub(r"\s+", " ", " ".join(t for _, _, t in _tesseract(prep(crop), 6, False))).upper())
+        return out
+
+    def find(heads: list[str]) -> dict:
+        def col(pattern: str, last: bool = True) -> int | None:
+            found = [i for i, h in enumerate(heads) if re.search(pattern, h)]
+            return (found[-1] if last else found[0]) if found else None
+        return {"date": col(r"\bDATE\b", False), "flight": col(r"FLIGHT", False), "total": col(r"TOTAL\s*NO", False),
+                "transit": col(r"TRNST|TRANSIT", False), "chd": col(r"CHD\s*0"), "ar1": col(r"\bAR\W?1\b"), "ar2": col(r"\bAR\W?2\b"),
+                "ar3": col(r"\bAR\W?3\b"), "pax": col(r"TOTAL\s*PAX")}
+
+    # The headings end at the first rule under them; on some sheets the area block has a rule of its own part-way
+    # down the headings ("Areawise ... Payble Pax" over "Ar-1 Ar-2 ..."), so the next rules are tried too.
+    for h in range(1, min(5, len(ys) - 3)):
+        cols = find(headings(ys[h]))
+        missing = [k for k in ("date", "total", "ar1", "ar2", "pax") if cols[k] is None]
+        if not missing:
+            ys = [ys[0]] + ys[h:]
+            break
     if missing:
         raise ReadError(f"The sheet's columns could not all be found (missing: {', '.join(missing)}). Import a clearer scan.")
 
@@ -302,11 +395,39 @@ def read_sheet(data: bytes) -> dict:
                       "total": vals["total"] or 0, "transit": vals["transit"], "chd": vals["chd"],
                       "ar1": vals["ar1"] or 0, "ar2": vals["ar2"] or 0, "ar3": vals["ar3"] or 0, "pax": vals["pax"] or 0,
                       "check": check if check.endswith("check") else ""})
-    # A TOTAL row not recognised by its label: the row after the last day whose figures are the days' sums.
+    # The sheet has a row per day of the month, then TOTAL; rules found further down belong to the small "NAME AREA"
+    # table under it (Sep 2026 FATT), not to the days.
+    if month_guess is not None:
+        import calendar
+        n = calendar.monthrange(month_guess.year, month_guess.month)[1]
+        if len(lines) > n:
+            extra = lines[n]
+            del lines[n:]
+            if total_row is None:
+                total_row = {k: extra[k] for k in ("total", "transit", "chd", "ar1", "ar2", "ar3", "pax")}
+            if len(rows_y) > n:
+                below = rows_y[n][1]
+                foot_text = " ".join(t for _, _, t in _tesseract(prep(clean[below:min(a.shape[0], below + 450), :], 1), 6, False))
+        # A TOTAL row not recognised by its label: the row after the last day whose figures are the days' sums.
     if total_row is None and lines and lines[-1]["day"] > 31 or (total_row is None and len(lines) > 1 and
                                                                   lines[-1]["pax"] == sum(r["pax"] for r in lines[:-1]) > 0):
         last = lines.pop()
         total_row = {k: last[k] for k in ("total", "transit", "chd", "ar1", "ar2", "ar3", "pax")}
+    # A day with no passengers (Total No of Pax and Total Pax 0) has nothing in Trnst Pax or CHD 0-5Y either: a figure
+    # read there is a mark on the scan when the TOTAL row agrees without it (e.g. a 0 read as 8). Otherwise it is flagged.
+    if total_row:
+        for k, name in (("transit", "Trnst Pax"), ("chd", "CHD 0-5Y")):
+            stray = [r for r in lines if not r["total"] and not r["pax"] and r[k]]
+            if not stray or total_row.get(k) is None:
+                continue
+            if sum(r[k] for r in lines) - sum(r[k] for r in stray) == total_row[k]:
+                for r in stray:
+                    warnings.append(f"Day {r['day']}: {name} read as {r[k]} on a day with no passengers; the TOTAL row ({total_row[k]}) "
+                                    f"agrees with 0, so 0 is used")
+                    r[k] = 0
+            else:
+                for r in stray:
+                    r["check"] = r.get("check") or f"{name} read as {r[k]} on a day with no passengers"
     # The area lines under the table: "262 x 2500 = 655,000", in area order.
     rates = [int(m.group(2).replace(",", "")) for m in re.finditer(r"(\d[\d,]*)\s*[xX×]\s*(\d[\d,]*)\s*=\s*([\d,]+)", foot_text)]
     details = {"day_rows": lines, "total_row": total_row or {}, "rates": rates[:3], "title_month": month_guess.isoformat() if month_guess else None}
@@ -325,7 +446,8 @@ def check_sheet(kind: str, details: dict) -> list[str]:
             out.append(f"Day {r['day']}: Ar-1 {r['ar1']} + Ar-2 {r['ar2']} + Ar-3 {r['ar3']} = {r['ar1'] + r['ar2'] + r['ar3']}, "
                        f"Total Pax {r['pax']}, Total No of Pax {r['total']}: check")
     tr = details.get("total_row") or {}
-    for k, name in (("ar1", "Ar-1"), ("ar2", "Ar-2"), ("ar3", "Ar-3"), ("pax", "Total Pax")):
+    for k, name in (("total", "Total No of Pax"), ("transit", "Trnst Pax"), ("chd", "CHD 0-5Y"), ("ar1", "Ar-1"), ("ar2", "Ar-2"),
+                    ("ar3", "Ar-3"), ("pax", "Total Pax")):
         s = sum(r[k] for r in rows)
         if tr.get(k) is not None and tr[k] != s:
             out.append(f"{name}: the days add up to {s}, the sheet's TOTAL row says {tr[k]}: check the days")
@@ -353,8 +475,8 @@ def lines_sheet(kind: str, details: dict, month: date) -> list[dict]:
 
 
 def lines_for(kind: str, details: dict, month: date) -> list[dict]:
-    return lines_p7p8(details) if kind == "P7P8" else lines_sheet(kind, details, month)
+    return lines_p7p8(details) if kind == "P7P8" else lines_emb(details) if kind == "EMB" else lines_sheet(kind, details, month)
 
 
 def recheck(kind: str, details: dict) -> list[str]:
-    return check_p7p8(details) if kind == "P7P8" else check_sheet(kind, details)
+    return check_p7p8(details) if kind == "P7P8" else check_emb(details) if kind == "EMB" else check_sheet(kind, details)
