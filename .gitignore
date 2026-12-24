@@ -34,3 +34,5 @@ lan-address.txt
 push-log.txt
 *.zip
 push-message.txt
+
+diagnose-log.txt

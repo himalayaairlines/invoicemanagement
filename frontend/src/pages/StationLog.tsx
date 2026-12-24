@@ -915,7 +915,12 @@ export default function StationLog() {
       )}
       {showTotal && (
         <CombinedSheet rows={sheetRows} title={totalLabel} header={segmentTabs} services={forAircraft(sheetRows[0].values)} stationId={stationId}
-                       stationCode={code} showCost={showCost} onClose={() => setSheetKeys([])} />
+                       stationCode={code} showCost={showCost} onClose={() => setSheetKeys([])} locked={sheetRows.some(locked)}
+                       onQty={(key, svc, q) => patchRow(key, (v) => {
+                         // An emptied box takes the service off that segment; a quantity puts it back as used.
+                         const { [svc]: _gone, ...rest } = v.services;
+                         return { ...v, services: q === "" ? rest : { ...v.services, [svc]: q }, not_used: v.not_used.filter((c) => c !== svc) };
+                       })} />
       )}
       {returnOpen && (
         <ReturnFlightDialog stationCode={code} today={today} day={defaultDay} aircraft={aircraft} onClose={() => setReturnOpen(false)}
@@ -1298,16 +1303,27 @@ function ServiceSheet({ row, stationId, stationCode, services, adjustments, lock
 
 /** Several flights (a round trip) worked out together: each service's quantity on every segment and in total,
  * then the charges of all of them in the invoice layout. Changes are made on the segment tabs. */
-function CombinedSheet({ rows, title, header, services, stationId, stationCode, showCost, onClose }: {
+function CombinedSheet({ rows, title, header, services, stationId, stationCode, showCost, onClose, locked, onQty }: {
   rows: Row[]; title: string; header: React.ReactNode; services: StationService[]; stationId: string; stationCode: string;
-  showCost: boolean; onClose: () => void;
+  showCost: boolean; onClose: () => void; locked: boolean; onQty: (key: string, svc: string, qty: string) => void;
 }) {
   const qty = (r: Row, code: string) => (r.values.not_used.includes(code) ? 0 : num(r.values.services[code] ?? ""));
   const { two, kind, inKind, setKind } = useKind(services);
   const usedIn = (k: Kind) => services.filter((s) => s.invoice_kind === k && rows.some((r) => qty(r, s.code) > 0)).length;
   const paxSplit = PAX_SPLIT_STATIONS.includes(stationCode);
   const saarc = SAARC_STATIONS.includes(stationCode);
-  const codes = services.filter((s) => inKind(s) && rows.some((r) => qty(r, s.code) > 0));
+  // Quantities are typed here for every segment: the services any segment lists (the usual ones start at 0).
+  const [picked, setPicked] = useState<string[]>([]);
+  const listed = (s: StationService) => picked.includes(s.code) || rows.some((r) => s.code in r.values.services && !r.values.not_used.includes(s.code));
+  const codes = services.filter((s) => inKind(s) && listed(s));
+  const available = services.filter((s) => inKind(s) && !listed(s));
+  const [choice, setChoice] = useState("");
+  const [addQty, setAddQty] = useState("");
+  const [forSeg, setForSeg] = useState("all");
+  const [addNote, setAddNote] = useState("");
+  const chosenSvc = services.find((x) => x.code === choice);
+  // An arrival at a station that bills on the departure takes only cargo.
+  const open = (r: Row, s: StationService) => !locked && (s.category.startsWith("Cargo") || !arrivalCargoOnly(r.values, stationCode));
   const sum = (f: keyof Values) => rows.reduce((t, r) => t + num(String(r.values[f] ?? "")), 0);
   const first = rows[0].values, last = rows[rows.length - 1].values;
   return (
@@ -1319,7 +1335,34 @@ function CombinedSheet({ rows, title, header, services, stationId, stationCode, 
       </p>
       {two && <div className="note-details" style={{ marginBottom: 8 }}>
         <KindPicker id="ct-kind" kind={kind} onChange={setKind} counts={{ AIRPORT: usedIn("AIRPORT"), GROUND_HANDLING: usedIn("GROUND_HANDLING") }} code={stationCode} /></div>}
-      {codes.length === 0 ? <Empty title="No services recorded yet" hint="Open a segment tab to enter its services." /> : (
+      {!locked && (
+        <form className="add-service" aria-label="Add a service with its quantity" onSubmit={(e) => {
+          e.preventDefault();
+          const svc = services.find((x) => x.code === choice);
+          if (!svc) return;
+          const targets = rows.filter((r, i) => (forSeg === "all" || String(i) === forSeg) && open(r, svc));
+          if (!targets.length) { setAddNote(`${svc.name} is billed on the departing flight: add it to the departure.`); return; }
+          for (const r of targets) onQty(r.key, svc.code, addQty.trim() || "1");
+          if (!picked.includes(svc.code)) setPicked((p) => [...p, svc.code]);
+          setAddNote(""); setChoice(""); setAddQty("");
+        }}>
+          <div className="filter grow"><label htmlFor="ct-pick">Service used</label>
+            <select id="ct-pick" value={choice} onChange={(e) => { setChoice(e.target.value); setAddNote(""); }}>
+              <option value="">{available.length ? `Choose from ${available.length} service(s)` : "Every contract service is already listed"}</option>
+              <ServiceOptions services={available} />
+            </select></div>
+          <div className="filter"><label htmlFor="ct-qty">Quantity{chosenSvc ? `, ${chosenSvc.unit}` : ""}</label>
+            <input id="ct-qty" inputMode="decimal" style={{ width: 100 }} value={addQty} placeholder="1" maxLength={12}
+                   onChange={(e) => setAddQty(e.target.value.replace(/[^0-9.]/g, ""))} /></div>
+          <div className="filter"><label htmlFor="ct-for">For</label>
+            <select id="ct-for" value={forSeg} onChange={(e) => setForSeg(e.target.value)}>
+              <option value="all">Every segment</option>
+              {rows.map((r, i) => <option key={r.key} value={String(i)}>Segment {i + 1}: {r.values.flight_number || "new"}</option>)}
+            </select></div>
+          <button className="btn btn-primary" type="submit" disabled={!choice}>Add service</button>
+        </form>)}
+      {addNote && <p className="tc-bad" role="status" style={{ marginTop: 0 }}>{addNote}</p>}
+      {codes.length === 0 ? <Empty title="No services listed yet" hint="Choose a service above, then type each segment's quantity." /> : (
         <div className="table-wrap" style={{ maxHeight: "40vh" }}>
           <table className="grid" aria-label="Services on all segments">
             <thead><tr><th>Service</th><th>Unit</th>{showCost && <th className="num">Rate</th>}
@@ -1330,7 +1373,15 @@ function CombinedSheet({ rows, title, header, services, stationId, stationCode, 
                 <tr key={s.code}>
                   <td style={{ whiteSpace: "normal" }}>{s.name}</td><td>{s.unit}</td>
                   {showCost && <td className="num">{s.basis === "UNIT" && s.rate ? money(s.rate) : ""}</td>}
-                  {rows.map((r) => <td key={r.key} className="num">{fmtQty(qty(r, s.code)) === "0" ? "-" : fmtQty(qty(r, s.code))}</td>)}
+                  {rows.map((r, i) => (
+                    <td key={r.key} className="num">
+                      {open(r, s)
+                        ? <input className="qty-input" inputMode="decimal" style={{ width: 80, textAlign: "right" }} maxLength={12}
+                                 aria-label={`${s.name}, segment ${i + 1} ${r.values.flight_number}`}
+                                 value={r.values.services[s.code] ?? ""}
+                                 onChange={(e) => onQty(r.key, s.code, e.target.value.replace(/[^0-9.]/g, ""))} />
+                        : fmtQty(qty(r, s.code)) === "0" ? "-" : fmtQty(qty(r, s.code))}
+                    </td>))}
                   <td className="num" data-testid={`total-${s.code}`}><strong>{fmtQty(rows.reduce((t, r) => t + qty(r, s.code), 0))}</strong></td>
                 </tr>
               ))}
@@ -1338,6 +1389,7 @@ function CombinedSheet({ rows, title, header, services, stationId, stationCode, 
           </table>
         </div>
       )}
+      {!locked && codes.length > 0 && <p className="muted" style={{ fontSize: 13 }}>Type each segment's quantity above. To add a service not listed, or an amount, open that segment's tab.</p>}
       {showCost && <InvoiceSummary stationId={stationId} stationCode={stationCode} rows={rows} title={title} kind={two ? kind : undefined} />}
       <div className="actions"><button className="btn btn-primary" onClick={onClose}>Done</button></div>
     </Dialog>
